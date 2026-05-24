@@ -86,6 +86,21 @@ button {
   text-align: center;
 }
 
+.kana-characters strong {
+  min-width: 148px;
+  max-width: 210px;
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kana-characters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .control-group button,
 .control-group select,
 .icon-button {
@@ -188,6 +203,11 @@ button {
   .control-group select {
     min-width: 78px;
     padding: 0 8px;
+  }
+
+  .kana-characters strong {
+    min-width: 112px;
+    max-width: 152px;
   }
 
   .metrics {

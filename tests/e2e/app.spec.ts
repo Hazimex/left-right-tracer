@@ -5,6 +5,7 @@ test("renders controls and canvas", async ({ page }) => {
 
   await expect(page.getByRole("button", { name: "多角形" })).toBeVisible();
   await expect(page.getByRole("button", { name: "円" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "ひらがな" })).toBeVisible();
   await expect(page.getByLabel("多角形の頂点数")).toBeVisible();
   await expect(page.getByLabel("円の位相差")).toBeVisible();
   await expect(page.getByRole("button", { name: "頂点編集" })).toBeVisible();
@@ -36,6 +37,98 @@ test("changes direction and independent hand speed", async ({ page }) => {
   await page.getByLabel("右手の速度").selectOption("1.5");
 
   await expect(page.getByText("左逆 1.0x / 右順 1.5x")).toBeVisible();
+});
+
+test("shows separate random hiragana characters and refreshes them", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "ひらがな" }).click();
+  await expect(page.getByLabel("状態").getByText("ひらがな")).toBeVisible();
+  await expect(page.getByLabel("ひらがなの文字")).toBeVisible();
+  await expect(page.getByLabel("ひらがなの文字").locator("span")).toHaveText("文字");
+  await expect(page.getByRole("button", { name: /次の文字/ })).toBeVisible();
+  await expect(page.getByText("左0% / 右0%")).toBeVisible();
+
+  const before = await page.getByLabel("ひらがなの文字").innerText();
+  await page.getByRole("button", { name: /次の文字/ }).click();
+  await expect.poll(async () => page.getByLabel("ひらがなの文字").innerText()).not.toBe(before);
+});
+
+test("advances hiragana only when the user traces the stroke", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "ひらがな" }).click();
+  await page.waitForTimeout(500);
+  await expect(page.getByText("左0% / 右0%")).toBeVisible();
+  const startPoints = await page.getByLabel("左右の位相ずれ軌跡").evaluate((canvas) => {
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      throw new Error("Target element was not a canvas.");
+    }
+
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const pixels = context?.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (!pixels) {
+      throw new Error("Canvas pixels were not available.");
+    }
+
+    const pixelRatio = canvas.width / rect.width;
+    const findDot = (left: number, right: number, prefersBlue: boolean) => {
+      let best = { score: -Infinity, x: 0, y: 0 };
+      for (let y = 0; y < canvas.height; y += 2) {
+        for (let x = Math.floor(left * pixelRatio); x < Math.floor(right * pixelRatio); x += 2) {
+          const index = (y * canvas.width + x) * 4;
+          const red = pixels[index];
+          const green = pixels[index + 1];
+          const blue = pixels[index + 2];
+          const score = prefersBlue ? blue + green - red : red - blue + green * 0.2;
+          if (score > best.score) {
+            best = { score, x: x / pixelRatio + rect.left, y: y / pixelRatio + rect.top };
+          }
+        }
+      }
+
+      return best;
+    };
+
+    return {
+      left: findDot(0, rect.width / 2, true),
+      right: findDot(rect.width / 2, rect.width, false),
+    };
+  });
+
+  const canvas = page.getByLabel("左右の位相ずれ軌跡");
+  await canvas.dispatchEvent("pointerdown", {
+    bubbles: true,
+    buttons: 1,
+    clientX: startPoints.left.x,
+    clientY: startPoints.left.y,
+    pointerId: 701,
+    pointerType: "mouse",
+  });
+  await canvas.dispatchEvent("pointermove", {
+    bubbles: true,
+    buttons: 1,
+    clientX: startPoints.left.x + 70,
+    clientY: startPoints.left.y - 14,
+    pointerId: 701,
+    pointerType: "mouse",
+  });
+  await canvas.dispatchEvent("pointerup", {
+    bubbles: true,
+    buttons: 0,
+    clientX: startPoints.left.x + 70,
+    clientY: startPoints.left.y - 14,
+    pointerId: 701,
+    pointerType: "mouse",
+  });
+
+  await expect.poll(async () => page.getByLabel("状態").innerText()).toContain("左");
+  await expect
+    .poll(async () => page.getByLabel("状態").innerText())
+    .not.toContain("左0% / 右0%");
+  await page.getByRole("button", { name: "リセット" }).click();
+  await expect(page.getByText("左0% / 右0%")).toBeVisible();
 });
 
 test("allows polygon vertices to be dragged before tracing", async ({ page }) => {

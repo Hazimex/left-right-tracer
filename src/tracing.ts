@@ -1,4 +1,4 @@
-export type TraceMode = "polygon" | "circle";
+export type TraceMode = "polygon" | "circle" | "kana";
 export type HandSide = "left" | "right";
 export type Direction = 1 | -1;
 
@@ -43,7 +43,7 @@ export function normalizeElapsed(elapsedTime: number, lapDurationMs: number) {
 
 function progressForSide(side: HandSide, elapsedTime: number, settings: TraceSettings) {
   const speed = clamp(settings.speedMultipliers[side] ?? 1, 0.25, 2);
-  const direction = settings.directions[side] ?? 1;
+  const direction = settings.mode === "kana" ? 1 : settings.directions[side] ?? 1;
   const { lapIndex, progress } = normalizeElapsed(elapsedTime * speed, settings.lapDurationMs);
   const directedProgress = direction === 1 ? progress : (1 - progress) % 1;
 
@@ -143,10 +143,12 @@ export function getTargetPoint(
     point = polygonVertices
       ? pointOnPolygonPath(polygonVertices, phaseProgress)
       : pointOnRegularPolygon(settings.polygonSides, phaseProgress, center, radius);
-  } else {
+  } else if (settings.mode === "circle") {
     const circleOffset = startOffset ?? (side === "left" ? settings.circleOffsetDegrees / 360 : 0);
     phaseProgress = (progress + circleOffset) % 1;
     point = pointOnCircle(phaseProgress, center, radius);
+  } else {
+    point = center;
   }
 
   return {

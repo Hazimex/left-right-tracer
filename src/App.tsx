@@ -1,5 +1,14 @@
-import { Pause, Play, RotateCcw } from "lucide-react";
+import { Pause, Play, RotateCcw, Shuffle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { KANA_STROKE_DATA } from "./kanaStrokeData";
+import {
+  buildStrokeTrace,
+  closestProgressOnStrokeTrace,
+  pointOnStrokeTrace,
+  type StrokeTrace,
+  type StrokeTraceTarget,
+} from "./kanaTrace";
+import { pickDifferentKanaCharacters, type KanaCharactersBySide } from "./kanaCharacters";
 import {
   clamp,
   distance,
@@ -10,6 +19,8 @@ import {
   pointOnPolygonPath,
   regularPolygonVertices,
   scoreFromDistance,
+  type TargetPoint,
+  type TraceMode,
   type TraceSettings,
 } from "./tracing";
 
@@ -26,6 +37,7 @@ type MonitorPositions = Record<HandSide, MonitorPosition | null>;
 type PolygonPointRatios = Record<HandSide, Point[] | null>;
 type CustomStartOffsets = Record<HandSide, number | null>;
 type StartOffsets = Record<HandSide, number>;
+type KanaProgress = Record<HandSide, number>;
 type EditMode = "none" | "vertices" | "starts";
 type MonitorDrag = {
   pointerId: number;
@@ -73,6 +85,9 @@ const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const CIRCLE_OFFSET_OPTIONS = Array.from({ length: 71 }, (_, index) => (index + 1) * 5);
 const VERTEX_HANDLE_RADIUS = 17;
 const START_HANDLE_RADIUS = 22;
+const INITIAL_KANA_PROGRESS: KanaProgress = { left: 0, right: 0 };
+
+type TraceTargets = Record<HandSide, TargetPoint | StrokeTraceTarget>;
 
 function handFromPoint(x: number, width: number): HandSide {
   return x < width / 2 ? "left" : "right";
@@ -95,7 +110,15 @@ function defaultStartOffset(side: HandSide, settings: TraceSettings) {
     return 0;
   }
 
-  return settings.mode === "polygon" ? 1 / settings.polygonSides : settings.circleOffsetDegrees / 360;
+  if (settings.mode === "polygon") {
+    return 1 / settings.polygonSides;
+  }
+
+  if (settings.mode === "circle") {
+    return settings.circleOffsetDegrees / 360;
+  }
+
+  return 0;
 }
 
 function startOffsetsForSettings(
@@ -147,6 +170,47 @@ function traceGeometry(width: number, height: number) {
   };
 
   return { centers, radius };
+}
+
+function effectiveLapDuration(settings: TraceSettings) {
+  return settings.lapDurationMs;
+}
+
+function kanaBoundsForSide(side: HandSide, width: number, height: number): StrokeTrace["bounds"] {
+  const sideWidth = width / 2;
+  const sideX = side === "left" ? 0 : sideWidth;
+  const insetX = Math.max(20, sideWidth * 0.055);
+  const top = Math.max(54, height * 0.2);
+  const bottom = Math.max(24, height * 0.08);
+  const availableHeight = Math.max(96, height - top - bottom);
+
+  return {
+    x: sideX + insetX,
+    y: top,
+    width: Math.max(120, sideWidth - insetX * 2),
+    height: Math.min(availableHeight, Math.max(112, height * 0.58)),
+  };
+}
+
+function kanaTracesForCanvas(
+  kanaCharacters: KanaCharactersBySide,
+  width: number,
+  height: number,
+): Record<HandSide, StrokeTrace> {
+  return {
+    left: buildStrokeTrace(kanaCharacters.left, KANA_STROKE_DATA, kanaBoundsForSide("left", width, height)),
+    right: buildStrokeTrace(kanaCharacters.right, KANA_STROKE_DATA, kanaBoundsForSide("right", width, height)),
+  };
+}
+
+function getKanaTargets(
+  kanaTraces: Record<HandSide, StrokeTrace>,
+  kanaProgress: Record<HandSide, number>,
+): TraceTargets {
+  return {
+    left: pointOnStrokeTrace(kanaTraces.left, kanaProgress.left),
+    right: pointOnStrokeTrace(kanaTraces.right, kanaProgress.right),
+  };
 }
 
 function clampPointToSide(point: Point, side: HandSide, width: number, height: number): Point {
@@ -204,7 +268,7 @@ function polygonPointsBySide(
   width: number,
   height: number,
   polygonPointRatios: PolygonPointRatios,
-) {
+): Record<HandSide, Point[]> {
   return {
     left: polygonPointsForSide("left", settings, centers.left, radius, width, height, polygonPointRatios),
     right: polygonPointsForSide("right", settings, centers.right, radius, width, height, polygonPointRatios),
@@ -432,6 +496,65 @@ function drawSideMonitor(
   context.restore();
 }
 
+function drawKanaTrace(
+  context: CanvasRenderingContext2D,
+  trace: StrokeTrace,
+  side: HandSide,
+  target: TargetPoint | StrokeTraceTarget,
+  width: number,
+) {
+  const hue = side === "left" ? 184 : 8;
+  const titleY = Math.max(26, trace.bounds.y - 32);
+  const wordY = Math.max(48, trace.bounds.y - 8);
+
+  context.save();
+  context.fillStyle = "rgba(45, 43, 39, 0.72)";
+  context.font = `600 ${Math.max(16, width * 0.017)}px system-ui`;
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillText(side === "left" ? "左手" : "右手", trace.bounds.x + trace.bounds.width / 2, titleY);
+
+  context.fillStyle = `hsla(${hue}, 44%, 30%, 0.8)`;
+  context.font = `700 ${Math.max(20, width * 0.022)}px system-ui`;
+  context.fillText(trace.word, trace.bounds.x + trace.bounds.width / 2, wordY);
+
+  context.lineCap = "round";
+  context.lineJoin = "round";
+
+  trace.segments.forEach((segment) => {
+    if (segment.points.length === 0) {
+      return;
+    }
+
+    const isActive =
+      "characterIndex" in target &&
+      target.characterIndex === segment.characterIndex &&
+      target.strokeIndex === segment.strokeIndex;
+    context.strokeStyle = isActive ? `hsla(${hue}, 56%, 34%, 0.64)` : `hsla(${hue}, 34%, 44%, 0.25)`;
+    context.lineWidth = isActive ? Math.max(7, width * 0.0065) : Math.max(4, width * 0.0048);
+    context.beginPath();
+    segment.points.forEach((point, index) => {
+      if (index === 0) {
+        context.moveTo(point.x, point.y);
+      } else {
+        context.lineTo(point.x, point.y);
+      }
+    });
+    context.stroke();
+
+    const first = segment.points[0];
+    context.fillStyle = isActive ? `hsla(${hue}, 72%, 38%, 0.88)` : "rgba(255, 255, 255, 0.72)";
+    context.strokeStyle = `hsla(${hue}, 42%, 38%, 0.42)`;
+    context.lineWidth = 2;
+    context.beginPath();
+    context.arc(first.x, first.y, isActive ? 6 : 4, 0, Math.PI * 2);
+    context.fill();
+    context.stroke();
+  });
+
+  context.restore();
+}
+
 function drawStartHandle(
   context: CanvasRenderingContext2D,
   point: Point,
@@ -471,6 +594,8 @@ function drawApp(
   polygonPointRatios: PolygonPointRatios,
   customStartOffsets: CustomStartOffsets,
   editMode: EditMode,
+  kanaCharacters: KanaCharactersBySide,
+  kanaProgress: KanaProgress,
 ): Metrics {
   const context = canvas.getContext("2d");
   const width = canvas.clientWidth;
@@ -512,6 +637,55 @@ function drawApp(
   context.lineTo(width / 2, height);
   context.stroke();
   context.restore();
+
+  if (settings.mode === "kana") {
+    const kanaTraces = kanaTracesForCanvas(kanaCharacters, width, height);
+    const targetBySide = getKanaTargets(kanaTraces, kanaProgress);
+
+    for (const side of SIDES) {
+      const target = targetBySide[side];
+      const trace = kanaTraces[side];
+      const pointer = pointers.find((item) => item.side === side);
+      const currentDistance = pointer ? distance(pointer.point, target) : null;
+      const tolerance = Math.max(34, Math.min(76, trace.bounds.height * 0.18));
+      const score = currentDistance === null ? 0 : scoreFromDistance(currentDistance, tolerance);
+      const hue = side === "left" ? 184 : 8;
+
+      metrics[side] = { distance: currentDistance, score };
+      drawKanaTrace(context, trace, side, target, width);
+
+      context.save();
+      context.fillStyle = `hsla(${hue}, 68%, ${44 + score * 10}%, 0.95)`;
+      context.strokeStyle = "rgba(255, 255, 255, 0.82)";
+      context.lineWidth = 4;
+      context.beginPath();
+      context.arc(target.x, target.y, 13 + score * 5, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+      context.restore();
+
+      if (pointer) {
+        context.save();
+        context.strokeStyle = `hsla(${hue}, 72%, 30%, 0.36)`;
+        context.fillStyle = `hsla(${hue}, 72%, 30%, 0.12)`;
+        context.lineWidth = 3;
+        context.beginPath();
+        context.arc(pointer.point.x, pointer.point.y, 24, 0, Math.PI * 2);
+        context.fill();
+        context.stroke();
+
+        context.strokeStyle = `hsla(${hue}, 54%, 38%, 0.28)`;
+        context.lineWidth = 2;
+        context.beginPath();
+        context.moveTo(pointer.point.x, pointer.point.y);
+        context.lineTo(target.x, target.y);
+        context.stroke();
+        context.restore();
+      }
+    }
+
+    return metrics;
+  }
 
   for (const side of SIDES) {
     const center = centers[side];
@@ -623,10 +797,14 @@ export function App() {
   const isRunningRef = useRef(false);
   const editModeRef = useRef<EditMode>("none");
   const settingsRef = useRef(INITIAL_SETTINGS);
+  const kanaCharactersRef = useRef<KanaCharactersBySide>(pickDifferentKanaCharacters(KANA_STROKE_DATA));
+  const kanaProgressRef = useRef<KanaProgress>(INITIAL_KANA_PROGRESS);
   const lastStatusUpdateRef = useRef(0);
   const [settings, setSettings] = useState<TraceSettings>(INITIAL_SETTINGS);
   const [isRunning, setIsRunning] = useState(false);
   const [editMode, setEditMode] = useState<EditMode>("none");
+  const [kanaCharacters, setKanaCharacters] = useState<KanaCharactersBySide>(kanaCharactersRef.current);
+  const [kanaProgress, setKanaProgress] = useState<KanaProgress>(INITIAL_KANA_PROGRESS);
   const [customStartOffsets, setCustomStartOffsets] = useState<CustomStartOffsets>({
     left: null,
     right: null,
@@ -636,10 +814,15 @@ export function App() {
     left: { distance: null, score: 0 },
     right: { distance: null, score: 0 },
   });
-  const currentLap = Math.floor(elapsedMs / settings.lapDurationMs) + 1;
+  const currentLap = Math.floor(elapsedMs / effectiveLapDuration(settings)) + 1;
+  const kanaCompletion = Math.round(((kanaProgress.left + kanaProgress.right) / 2) * 100);
   const totalScore = Math.round(((metrics.left.score + metrics.right.score) / 2) * 100);
 
   const modeLabel = useMemo(() => {
+    if (settings.mode === "kana") {
+      return "ひらがな";
+    }
+
     if (settings.mode === "polygon") {
       return `${settings.polygonSides}角形`;
     }
@@ -650,11 +833,15 @@ export function App() {
     return `円 ${relativeDegrees}度`;
   }, [customStartOffsets, settings]);
   const motionLabel = useMemo(() => {
+    if (settings.mode === "kana") {
+      return `左${Math.round(kanaProgress.left * 100)}% / 右${Math.round(kanaProgress.right * 100)}%`;
+    }
+
     const leftDirection = settings.directions.left === 1 ? "順" : "逆";
     const rightDirection = settings.directions.right === 1 ? "順" : "逆";
 
     return `左${leftDirection} ${settings.speedMultipliers.left.toFixed(1)}x / 右${rightDirection} ${settings.speedMultipliers.right.toFixed(1)}x`;
-  }, [settings.directions.left, settings.directions.right, settings.speedMultipliers.left, settings.speedMultipliers.right]);
+  }, [kanaProgress.left, kanaProgress.right, settings]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -667,6 +854,14 @@ export function App() {
   useEffect(() => {
     editModeRef.current = editMode;
   }, [editMode]);
+
+  useEffect(() => {
+    kanaCharactersRef.current = kanaCharacters;
+  }, [kanaCharacters]);
+
+  useEffect(() => {
+    kanaProgressRef.current = kanaProgress;
+  }, [kanaProgress]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -714,6 +909,8 @@ export function App() {
           polygonPointRatiosRef.current,
           customStartOffsetsRef.current,
           editModeRef.current,
+          kanaCharactersRef.current,
+          kanaProgressRef.current,
         );
 
         if (now - lastStatusUpdateRef.current > 100) {
@@ -744,6 +941,35 @@ export function App() {
     };
   };
 
+  const resetKanaProgress = () => {
+    kanaProgressRef.current = INITIAL_KANA_PROGRESS;
+    setKanaProgress(INITIAL_KANA_PROGRESS);
+  };
+
+  const updateKanaPointer = (side: HandSide, point: Point, canvas: HTMLCanvasElement) => {
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    const trace = kanaTracesForCanvas(kanaCharactersRef.current, width, height)[side];
+    const projection = closestProgressOnStrokeTrace(trace, point);
+    const currentProgress = kanaProgressRef.current[side];
+    const currentTarget = pointOnStrokeTrace(trace, currentProgress);
+    const tolerance = Math.max(36, Math.min(82, trace.bounds.height * 0.2));
+    const isNearCurrentTarget = distance(point, currentTarget) <= tolerance;
+    const isNearTrace = projection.distance <= tolerance;
+    const isForward = projection.progress >= currentProgress - 0.01;
+    const nextProgress =
+      isNearCurrentTarget && isNearTrace && isForward
+        ? Math.max(currentProgress, Math.min(0.999_999, projection.progress))
+        : currentProgress;
+    const next = {
+      ...kanaProgressRef.current,
+      [side]: nextProgress,
+    };
+
+    kanaProgressRef.current = next;
+    setKanaProgress(next);
+  };
+
   const moveMonitor = (canvas: HTMLCanvasElement, point: Point) => {
     const drag = monitorDragRef.current;
     if (!drag) {
@@ -764,7 +990,7 @@ export function App() {
     };
   };
 
-  const currentPolygonPoints = (canvas: HTMLCanvasElement) => {
+  const currentPolygonPoints = (canvas: HTMLCanvasElement): Record<HandSide, Point[]> => {
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const { centers, radius } = traceGeometry(width, height);
@@ -897,6 +1123,10 @@ export function App() {
 
     const point = pointFromEvent(event, canvas);
     const side = handFromPoint(point.x, canvas.clientWidth);
+    if (settingsRef.current.mode === "kana") {
+      updateKanaPointer(side, point, canvas);
+    }
+
     pointerMapRef.current.set(event.pointerId, {
       id: event.pointerId,
       side,
@@ -1057,7 +1287,18 @@ export function App() {
     startDragRef.current = null;
   };
 
+  const resetPractice = () => {
+    stopAtStart();
+    if (settingsRef.current.mode === "kana") {
+      resetKanaProgress();
+    }
+  };
+
   const toggleStartEditMode = () => {
+    if (settingsRef.current.mode === "kana") {
+      return;
+    }
+
     stopAtStart();
     setEditMode((value) => {
       const nextMode = value === "starts" ? "none" : "starts";
@@ -1067,17 +1308,26 @@ export function App() {
     });
   };
 
+  const switchMode = (mode: TraceMode) => {
+    stopAtStart();
+    editModeRef.current = "none";
+    setEditMode("none");
+    setSettings((value) => ({ ...value, mode }));
+  };
+
+  const nextKanaCharacters = () => {
+    stopAtStart();
+    resetKanaProgress();
+    setKanaCharacters((value) => {
+      const next = pickDifferentKanaCharacters(KANA_STROKE_DATA, Math.random, value);
+      kanaCharactersRef.current = next;
+
+      return next;
+    });
+  };
+
   const reset = () => {
-    isRunningRef.current = false;
-    setIsRunning(false);
-    setElapsedMs(0);
-    elapsedRef.current = 0;
-    pausedAtRef.current = 0;
-    startAtRef.current = null;
-    pointerMapRef.current.clear();
-    monitorDragRef.current = null;
-    vertexDragRef.current = null;
-    startDragRef.current = null;
+    resetPractice();
   };
 
   const maybeAutoStart = (canvas: HTMLCanvasElement) => {
@@ -1087,6 +1337,15 @@ export function App() {
 
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
+
+    if (settingsRef.current.mode === "kana") {
+      pausedAtRef.current = elapsedRef.current;
+      isRunningRef.current = true;
+      setIsRunning(true);
+      startAtRef.current = null;
+      return;
+    }
+
     const { centers, radius } = traceGeometry(width, height);
     const polygonPoints = polygonPointsBySide(
       settingsRef.current,
@@ -1122,19 +1381,23 @@ export function App() {
           <button
             className={settings.mode === "polygon" ? "active" : ""}
             type="button"
-            onClick={() => setSettings((value) => ({ ...value, mode: "polygon" }))}
+            onClick={() => switchMode("polygon")}
           >
             多角形
           </button>
           <button
             className={settings.mode === "circle" ? "active" : ""}
             type="button"
-            onClick={() => {
-              setEditMode((value) => (value === "vertices" ? "none" : value));
-              setSettings((value) => ({ ...value, mode: "circle" }));
-            }}
+            onClick={() => switchMode("circle")}
           >
             円
+          </button>
+          <button
+            className={settings.mode === "kana" ? "active" : ""}
+            type="button"
+            onClick={() => switchMode("kana")}
+          >
+            ひらがな
           </button>
         </div>
 
@@ -1168,6 +1431,7 @@ export function App() {
           </button>
           <button
             className={editMode === "starts" ? "active" : ""}
+            disabled={settings.mode === "kana"}
             type="button"
             onClick={toggleStartEditMode}
           >
@@ -1196,11 +1460,23 @@ export function App() {
           </select>
         </label>
 
+        {settings.mode === "kana" && (
+          <div className="control-group kana-characters" aria-label="ひらがなの文字">
+            <span>文字</span>
+            <strong>{`${kanaCharacters.left} / ${kanaCharacters.right}`}</strong>
+            <button type="button" onClick={nextKanaCharacters}>
+              <Shuffle size={16} />
+              次の文字
+            </button>
+          </div>
+        )}
+
         {SIDES.map((side) => (
           <div className="control-group hand-motion" key={side} aria-label={`${sideLabel(side)}手の動き`}>
             <span>{sideLabel(side)}手</span>
             <button
               className={settings.directions[side] === -1 ? "active" : ""}
+              disabled={settings.mode === "kana"}
               type="button"
               onClick={() =>
                 setSettings((value) => ({
@@ -1212,10 +1488,11 @@ export function App() {
                 }))
               }
             >
-              {settings.directions[side] === 1 ? "順" : "逆"}
+              {settings.mode === "kana" ? "筆順" : settings.directions[side] === 1 ? "順" : "逆"}
             </button>
             <select
               aria-label={`${sideLabel(side)}手の速度`}
+              disabled={settings.mode === "kana"}
               value={settings.speedMultipliers[side]}
               onChange={(event) =>
                 setSettings((value) => ({
@@ -1262,7 +1539,7 @@ export function App() {
         </div>
         <div>
           <span>周回</span>
-          <strong>{currentLap}</strong>
+          <strong>{settings.mode === "kana" ? `${kanaCompletion}%` : currentLap}</strong>
         </div>
         <div>
           <span>左ズレ</span>
