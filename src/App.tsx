@@ -1469,14 +1469,49 @@ export function App() {
       return;
     }
 
-    const preventGestureNavigation = (event: TouchEvent) => {
-      event.preventDefault();
+    const fullscreenDocument = document as Document & {
+      webkitFullscreenElement?: Element | null;
     };
+    const rootElement = document.getElementById("root");
+    const fullscreenElement =
+      (document.fullscreenElement ?? fullscreenDocument.webkitFullscreenElement ?? document.documentElement) as
+        | HTMLElement
+        | null;
+    const gestureTargets: EventTarget[] = [
+      window,
+      document,
+      document.documentElement,
+      document.body,
+      rootElement,
+      fullscreenElement,
+    ].filter((target): target is NonNullable<typeof target> => target !== null);
+    const preventGestureNavigation = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    document.documentElement.classList.add("fullscreen-active");
+    document.body.classList.add("fullscreen-active");
+    rootElement?.classList.add("fullscreen-active");
+    fullscreenElement?.classList.add("fullscreen-active");
 
-    document.addEventListener("touchmove", preventGestureNavigation, { passive: false });
+    gestureTargets.forEach((target) => {
+      target.addEventListener("touchmove", preventGestureNavigation, { capture: true, passive: false });
+      target.addEventListener("gesturestart", preventGestureNavigation, { capture: true, passive: false });
+      target.addEventListener("gesturechange", preventGestureNavigation, { capture: true, passive: false });
+      target.addEventListener("gestureend", preventGestureNavigation, { capture: true, passive: false });
+    });
 
     return () => {
-      document.removeEventListener("touchmove", preventGestureNavigation);
+      document.documentElement.classList.remove("fullscreen-active");
+      document.body.classList.remove("fullscreen-active");
+      rootElement?.classList.remove("fullscreen-active");
+      fullscreenElement?.classList.remove("fullscreen-active");
+      gestureTargets.forEach((target) => {
+        target.removeEventListener("touchmove", preventGestureNavigation, { capture: true });
+        target.removeEventListener("gesturestart", preventGestureNavigation, { capture: true });
+        target.removeEventListener("gesturechange", preventGestureNavigation, { capture: true });
+        target.removeEventListener("gestureend", preventGestureNavigation, { capture: true });
+      });
     };
   }, [isFullscreen]);
 

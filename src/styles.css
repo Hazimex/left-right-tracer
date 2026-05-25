@@ -26,6 +26,14 @@ body {
   overflow: hidden;
 }
 
+html.fullscreen-active,
+body.fullscreen-active,
+#root.fullscreen-active,
+.fullscreen-active {
+  overscroll-behavior: none;
+  touch-action: none;
+}
+
 button,
 input,
 select {
