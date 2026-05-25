@@ -6,12 +6,18 @@ test("renders controls and canvas", async ({ page }) => {
   await expect(page.getByRole("button", { name: "多角形" })).toBeVisible();
   await expect(page.getByRole("button", { name: "円" })).toBeVisible();
   await expect(page.getByRole("button", { name: "ひらがな" })).toBeVisible();
-  await expect(page.getByLabel("多角形の頂点数")).toBeVisible();
+  await expect(page.getByRole("button", { name: "小1・小2漢字" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "全画面" })).toBeVisible();
+  await expect(page.getByLabel("左手の形状")).toBeVisible();
+  await expect(page.getByLabel("右手の形状")).toBeVisible();
+  await expect(page.getByLabel("左手の頂点数")).toBeVisible();
+  await expect(page.getByLabel("右手の頂点数")).toBeVisible();
   await expect(page.getByLabel("円の位相差")).toBeVisible();
   await expect(page.getByRole("button", { name: "頂点編集" })).toBeVisible();
   await expect(page.getByRole("button", { name: "開始点編集" })).toBeVisible();
   await expect(page.getByLabel("左手の速度")).toBeVisible();
   await expect(page.getByLabel("右手の速度")).toBeVisible();
+  await expect(page.getByLabel("逆回転までの周回数")).toBeVisible();
   await expect(page.getByLabel("左右の位相ずれ軌跡")).toBeVisible();
   await expect(page.getByText("左ズレ")).toBeVisible();
   await expect(page.getByText("右ズレ")).toBeVisible();
@@ -26,17 +32,38 @@ test("switches between polygon and circle settings", async ({ page }) => {
   await expect(page.getByText("円 15度")).toBeVisible();
 
   await page.getByRole("button", { name: "多角形" }).click();
-  await page.getByLabel("多角形の頂点数").selectOption("6");
+  await page.getByLabel("左手の頂点数").selectOption("6");
+  await page.getByLabel("右手の頂点数").selectOption("6");
   await expect(page.getByLabel("状態").getByText("6角形")).toBeVisible();
+});
+
+test("allows different shapes per hand", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByLabel("左手の形状").selectOption("circle");
+  await page.getByLabel("右手の形状").selectOption("polygon");
+  await page.getByLabel("右手の頂点数").selectOption("5");
+
+  await expect(page.getByLabel("状態").getByText("左円 / 右5角形")).toBeVisible();
+  await expect(page.getByLabel("左手の頂点数")).toBeDisabled();
+  await expect(page.getByLabel("右手の頂点数")).toBeEnabled();
 });
 
 test("changes direction and independent hand speed", async ({ page }) => {
   await page.goto("/");
 
   await page.getByRole("button", { name: "順" }).first().click();
-  await page.getByLabel("右手の速度").selectOption("1.5");
+  await page.getByLabel("右手の速度").selectOption("0.75");
 
-  await expect(page.getByText("左逆 1.0x / 右順 1.5x")).toBeVisible();
+  await expect(page.getByText("左逆 1x / 右順 1.5x")).toBeVisible();
+});
+
+test("uses five laps as the default auto-reverse interval and lets it be changed", async ({ page }) => {
+  await page.goto("/");
+
+  await expect(page.getByLabel("逆回転までの周回数")).toHaveValue("5");
+  await page.getByLabel("逆回転までの周回数").selectOption("2");
+  await expect(page.getByLabel("逆回転までの周回数")).toHaveValue("2");
 });
 
 test("shows separate random hiragana characters and refreshes them", async ({ page }) => {
@@ -44,14 +71,101 @@ test("shows separate random hiragana characters and refreshes them", async ({ pa
 
   await page.getByRole("button", { name: "ひらがな" }).click();
   await expect(page.getByLabel("状態").getByText("ひらがな")).toBeVisible();
-  await expect(page.getByLabel("ひらがなの文字")).toBeVisible();
-  await expect(page.getByLabel("ひらがなの文字").locator("span")).toHaveText("文字");
+  await expect(page.getByLabel("練習文字")).toBeVisible();
+  await expect(page.getByLabel("練習文字").locator("span")).toHaveText("文字");
   await expect(page.getByRole("button", { name: /次の文字/ })).toBeVisible();
   await expect(page.getByText("左0% / 右0%")).toBeVisible();
 
-  const before = await page.getByLabel("ひらがなの文字").innerText();
+  const before = await page.getByLabel("練習文字").innerText();
   await page.getByRole("button", { name: /次の文字/ }).click();
-  await expect.poll(async () => page.getByLabel("ひらがなの文字").innerText()).not.toBe(before);
+  await expect.poll(async () => page.getByLabel("練習文字").innerText()).not.toBe(before);
+});
+
+test("shows separate random grade 1 and 2 kanji characters and refreshes them", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "小1・小2漢字" }).click();
+  await expect(page.getByLabel("状態").getByText("小1・小2漢字")).toBeVisible();
+  await expect(page.getByLabel("練習文字")).toBeVisible();
+  await expect(page.getByLabel("練習文字").locator("span")).toHaveText("文字");
+  await expect(page.getByRole("button", { name: /次の文字/ })).toBeVisible();
+  await expect(page.getByText("左0% / 右0%")).toBeVisible();
+
+  const before = await page.getByLabel("練習文字").innerText();
+  await page.getByRole("button", { name: /次の文字/ }).click();
+  await expect.poll(async () => page.getByLabel("練習文字").innerText()).not.toBe(before);
+});
+
+test("advances grade 1 and 2 kanji when the user traces the first stroke", async ({ page }) => {
+  await page.addInitScript(() => {
+    Math.random = () => 0;
+  });
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "小1・小2漢字" }).click();
+  await page.waitForTimeout(500);
+  await expect(page.getByLabel("練習文字")).toContainText("一 / 右");
+  await expect(page.getByText("左0% / 右0%")).toBeVisible();
+
+  const start = await page.getByLabel("左右の位相ずれ軌跡").evaluate((canvas) => {
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      throw new Error("Target element was not a canvas.");
+    }
+
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const pixels = context?.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (!pixels) {
+      throw new Error("Canvas pixels were not available.");
+    }
+
+    const pixelRatio = canvas.width / rect.width;
+    let best = { score: -Infinity, x: 0, y: 0 };
+    for (let y = 0; y < canvas.height; y += 2) {
+      for (let x = 0; x < Math.floor((rect.width / 2) * pixelRatio); x += 2) {
+        const index = (y * canvas.width + x) * 4;
+        const red = pixels[index];
+        const green = pixels[index + 1];
+        const blue = pixels[index + 2];
+        const score = blue + green - red;
+        if (score > best.score) {
+          best = { score, x: x / pixelRatio + rect.left, y: y / pixelRatio + rect.top };
+        }
+      }
+    }
+
+    return best;
+  });
+
+  const canvas = page.getByLabel("左右の位相ずれ軌跡");
+  await canvas.dispatchEvent("pointerdown", {
+    bubbles: true,
+    buttons: 1,
+    clientX: start.x,
+    clientY: start.y,
+    pointerId: 901,
+    pointerType: "mouse",
+  });
+  await canvas.dispatchEvent("pointermove", {
+    bubbles: true,
+    buttons: 1,
+    clientX: start.x + 80,
+    clientY: start.y,
+    pointerId: 901,
+    pointerType: "mouse",
+  });
+  await canvas.dispatchEvent("pointerup", {
+    bubbles: true,
+    buttons: 0,
+    clientX: start.x + 80,
+    clientY: start.y,
+    pointerId: 901,
+    pointerType: "mouse",
+  });
+
+  await expect
+    .poll(async () => page.getByLabel("状態").innerText())
+    .not.toContain("左0% / 右0%");
 });
 
 test("advances hiragana only when the user traces the stroke", async ({ page }) => {
@@ -129,6 +243,171 @@ test("advances hiragana only when the user traces the stroke", async ({ page }) 
     .not.toContain("左0% / 右0%");
   await page.getByRole("button", { name: "リセット" }).click();
   await expect(page.getByText("左0% / 右0%")).toBeVisible();
+});
+
+test("keeps a hiragana pointer assigned to the side where it started", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "ひらがな" }).click();
+  await page.waitForTimeout(500);
+
+  const points = await page.getByLabel("左右の位相ずれ軌跡").evaluate((canvas) => {
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      throw new Error("Target element was not a canvas.");
+    }
+
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const pixels = context?.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (!pixels) {
+      throw new Error("Canvas pixels were not available.");
+    }
+
+    const pixelRatio = canvas.width / rect.width;
+    let best = { score: -Infinity, x: 0, y: 0 };
+    for (let y = 0; y < canvas.height; y += 2) {
+      for (let x = 0; x < Math.floor((rect.width / 2) * pixelRatio); x += 2) {
+        const index = (y * canvas.width + x) * 4;
+        const score = pixels[index + 2] + pixels[index + 1] - pixels[index];
+        if (score > best.score) {
+          best = { score, x: x / pixelRatio + rect.left, y: y / pixelRatio + rect.top };
+        }
+      }
+    }
+
+    return {
+      start: best,
+      acrossCenter: {
+        x: rect.left + rect.width / 2 + 24,
+        y: best.y,
+      },
+    };
+  });
+
+  const canvas = page.getByLabel("左右の位相ずれ軌跡");
+  await canvas.dispatchEvent("pointerdown", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.start.x,
+    clientY: points.start.y,
+    pointerId: 801,
+    pointerType: "mouse",
+  });
+  await canvas.dispatchEvent("pointermove", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.acrossCenter.x,
+    clientY: points.acrossCenter.y,
+    pointerId: 801,
+    pointerType: "mouse",
+  });
+
+  await expect.poll(async () => page.getByLabel("状態").innerText()).not.toContain("左ズレ\n--");
+  await expect.poll(async () => page.getByLabel("状態").innerText()).toContain("右ズレ\n--");
+  await canvas.dispatchEvent("pointerup", {
+    bubbles: true,
+    buttons: 0,
+    clientX: points.acrossCenter.x,
+    clientY: points.acrossCenter.y,
+    pointerId: 801,
+    pointerType: "mouse",
+  });
+});
+
+test("keeps touch hiragana pointers active after leaving the canvas boundary", async ({ page }) => {
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "ひらがな" }).click();
+  await page.waitForTimeout(500);
+
+  const points = await page.getByLabel("左右の位相ずれ軌跡").evaluate((canvas) => {
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      throw new Error("Target element was not a canvas.");
+    }
+
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const pixels = context?.getImageData(0, 0, canvas.width, canvas.height).data;
+    if (!pixels) {
+      throw new Error("Canvas pixels were not available.");
+    }
+
+    const pixelRatio = canvas.width / rect.width;
+    const findDot = (left: number, right: number, prefersBlue: boolean) => {
+      let best = { score: -Infinity, x: 0, y: 0 };
+      for (let y = 0; y < canvas.height; y += 2) {
+        for (let x = Math.floor(left * pixelRatio); x < Math.floor(right * pixelRatio); x += 2) {
+          const index = (y * canvas.width + x) * 4;
+          const red = pixels[index];
+          const green = pixels[index + 1];
+          const blue = pixels[index + 2];
+          const score = prefersBlue ? blue + green - red : red - blue + green * 0.2;
+          if (score > best.score) {
+            best = { score, x: x / pixelRatio + rect.left, y: y / pixelRatio + rect.top };
+          }
+        }
+      }
+
+      return best;
+    };
+
+    return {
+      left: findDot(0, rect.width / 2, true),
+      right: findDot(rect.width / 2, rect.width, false),
+      outside: { x: rect.left - 24, y: rect.top + rect.height / 2 },
+    };
+  });
+
+  const canvas = page.getByLabel("左右の位相ずれ軌跡");
+  await canvas.dispatchEvent("pointerdown", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.left.x,
+    clientY: points.left.y,
+    isPrimary: true,
+    pointerId: 901,
+    pointerType: "touch",
+  });
+  await canvas.dispatchEvent("pointerdown", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.right.x,
+    clientY: points.right.y,
+    isPrimary: false,
+    pointerId: 902,
+    pointerType: "touch",
+  });
+  await canvas.dispatchEvent("pointerleave", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.outside.x,
+    clientY: points.outside.y,
+    isPrimary: true,
+    pointerId: 901,
+    pointerType: "touch",
+  });
+  await canvas.dispatchEvent("pointermove", {
+    bubbles: true,
+    buttons: 1,
+    clientX: points.left.x + 48,
+    clientY: points.left.y - 8,
+    isPrimary: true,
+    pointerId: 901,
+    pointerType: "touch",
+  });
+
+  await expect.poll(async () => page.getByLabel("状態").innerText()).not.toContain("左0% / 右0%");
+
+  for (const pointerId of [901, 902]) {
+    await canvas.dispatchEvent("pointerup", {
+      bubbles: true,
+      buttons: 0,
+      clientX: points.left.x,
+      clientY: points.left.y,
+      pointerId,
+      pointerType: "touch",
+    });
+  }
 });
 
 test("allows polygon vertices to be dragged before tracing", async ({ page }) => {

@@ -43,9 +43,30 @@ export type StrokeTraceProjection = {
   strokeIndex: number;
 };
 
+export type StrokeStepRange = {
+  character: string;
+  characterIndex: number;
+  strokeIndex: number;
+  holdStartProgress: number;
+  strokeStartProgress: number;
+  strokeEndProgress: number;
+};
+
+export type ClosestProgressOptions = {
+  characterIndex?: number;
+  maxProgress?: number;
+  minProgress?: number;
+  strokeIndex?: number;
+};
+
 export const KANA_TRACE_SOURCE_SIZE = 1024;
 export const KANA_GRAPHICS_BASELINE = 900;
 export const KANA_LAP_DURATION_MS = 18_000;
+const KANA_STROKE_VARIANT_EXCLUSIONS: Record<string, Set<number>> = {
+  "す": new Set([2]),
+  "ず": new Set([2]),
+  "の": new Set([1]),
+};
 
 export function filterVisibleMedianStrokes(strokes: Point[][]): Point[][] {
   return strokes.filter((stroke) => {
@@ -59,6 +80,12 @@ export function filterVisibleMedianStrokes(strokes: Point[][]): Point[][] {
       first.y <= KANA_TRACE_SOURCE_SIZE
     );
   });
+}
+
+export function filterCanonicalMedianStrokes(character: string, strokes: Point[][]): Point[][] {
+  const excludedStrokeIndexes = KANA_STROKE_VARIANT_EXCLUSIONS[character] ?? new Set<number>();
+
+  return filterVisibleMedianStrokes(strokes).filter((_stroke, strokeIndex) => !excludedStrokeIndexes.has(strokeIndex));
 }
 
 export function segmentLength(points: Point[]): number {
@@ -122,6 +149,33 @@ function closestPointOnSegment(point: Point, from: Point, to: Point) {
   };
 }
 
+function clampProjectionToProgressWindow(
+  trace: StrokeTrace,
+  point: Point,
+  projection: StrokeTraceProjection,
+  minProgress?: number,
+  maxProgress?: number,
+): StrokeTraceProjection {
+  const clampedProgress = clamp(
+    projection.progress,
+    minProgress ?? Number.NEGATIVE_INFINITY,
+    maxProgress ?? Number.POSITIVE_INFINITY,
+  );
+
+  if (clampedProgress === projection.progress) {
+    return projection;
+  }
+
+  const clampedPoint = pointOnStrokeTrace(trace, clampedProgress);
+
+  return {
+    ...projection,
+    progress: clampedProgress,
+    point: clampedPoint,
+    distance: distance(point, clampedPoint),
+  };
+}
+
 export function kanaPointToCanvas(point: Point, x: number, y: number, size: number): Point {
   return {
     x: x + (point.x / KANA_TRACE_SOURCE_SIZE) * size,
@@ -152,7 +206,7 @@ export function buildStrokeTrace(
     }
 
     const characterX = startX + characterIndex * (size + gap);
-    filterVisibleMedianStrokes(glyph.strokes).forEach((stroke, strokeIndex) => {
+    filterCanonicalMedianStrokes(character, glyph.strokes).forEach((stroke, strokeIndex) => {
       const points = stroke.map((point) => kanaPointToCanvas(point, characterX, startY, size));
 
       segments.push({
@@ -236,9 +290,163 @@ export function pointOnStrokeTrace(trace: StrokeTrace, progress: number): Stroke
   };
 }
 
+export function strokeStepRanges(trace: StrokeTrace): StrokeStepRange[] {
+  let offset = 0;
+
+  return trace.segments.map((segment) => {
+    const holdStartProgress = offset / trace.totalLength;
+    const strokeStartProgress = (offset + trace.holdLength) / trace.totalLength;
+    const strokeEndProgress = (offset + trace.holdLength + segment.length) / trace.totalLength;
+    offset += trace.holdLength + segment.length;
+
+    return {
+      character: segment.character,
+      characterIndex: segment.characterIndex,
+      strokeIndex: segment.strokeIndex,
+      holdStartProgress,
+      strokeStartProgress,
+      strokeEndProgress,
+    };
+  });
+}
+
+export function strokeStepRangeForTarget(
+  trace: StrokeTrace,
+  target: Pick<StrokeTraceTarget, "characterIndex" | "strokeIndex">,
+): StrokeStepRange | null {
+  return (
+    strokeStepRanges(trace).find(
+      (range) => range.characterIndex === target.characterIndex && range.strokeIndex === target.strokeIndex,
+    ) ?? null
+  );
+}
+
+export function nextStrokeStepRange(
+  trace: StrokeTrace,
+  current: Pick<StrokeStepRange, "characterIndex" | "strokeIndex">,
+): StrokeStepRange | null {
+  const ranges = strokeStepRanges(trace);
+  const currentIndex = ranges.findIndex(
+    (range) => range.characterIndex === current.characterIndex && range.strokeIndex === current.strokeIndex,
+  );
+
+  return currentIndex >= 0 ? ranges[currentIndex + 1] ?? null : null;
+}
+
+function strokeSegmentForRange(
+  trace: StrokeTrace,
+  range: Pick<StrokeStepRange, "characterIndex" | "strokeIndex">,
+): StrokeSegment | null {
+  return (
+    trace.segments.find(
+      (segment) => segment.characterIndex === range.characterIndex && segment.strokeIndex === range.strokeIndex,
+    ) ?? null
+  );
+}
+
+function strokeDirection(points: Point[]) {
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (!first || !last) {
+    return null;
+  }
+
+  const dx = last.x - first.x;
+  const dy = last.y - first.y;
+  const length = Math.hypot(dx, dy);
+  if (length === 0) {
+    return null;
+  }
+
+  return { x: dx / length, y: dy / length };
+}
+
+function directionSimilarity(a: Point[], b: Point[]) {
+  const directionA = strokeDirection(a);
+  const directionB = strokeDirection(b);
+  if (!directionA || !directionB) {
+    return 0;
+  }
+
+  return Math.abs(directionA.x * directionB.x + directionA.y * directionB.y);
+}
+
+function pointToPolylineDistance(point: Point, polyline: Point[]) {
+  if (polyline.length === 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  if (polyline.length === 1) {
+    return distance(point, polyline[0]);
+  }
+
+  let closestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 1; index < polyline.length; index += 1) {
+    const projection = closestPointOnSegment(point, polyline[index - 1], polyline[index]);
+    if (projection.distance < closestDistance) {
+      closestDistance = projection.distance;
+    }
+  }
+
+  return closestDistance;
+}
+
+function minimumPolylineDistance(a: Point[], b: Point[]) {
+  let closestDistance = Number.POSITIVE_INFINITY;
+
+  for (const point of a) {
+    closestDistance = Math.min(closestDistance, pointToPolylineDistance(point, b));
+  }
+
+  for (const point of b) {
+    closestDistance = Math.min(closestDistance, pointToPolylineDistance(point, a));
+  }
+
+  return closestDistance;
+}
+
+export function requiresFreshTouchForAdjacentStroke(
+  trace: StrokeTrace,
+  currentStep: Pick<StrokeStepRange, "characterIndex" | "strokeIndex" | "strokeStartProgress" | "strokeEndProgress">,
+  nextStep: Pick<StrokeStepRange, "characterIndex" | "strokeIndex" | "strokeStartProgress" | "strokeEndProgress">,
+) {
+  const currentLength = Math.max(0, (currentStep.strokeEndProgress - currentStep.strokeStartProgress) * trace.totalLength);
+  const nextLength = Math.max(0, (nextStep.strokeEndProgress - nextStep.strokeStartProgress) * trace.totalLength);
+  const currentEnd = pointOnStrokeTrace(trace, currentStep.strokeEndProgress);
+  const nextStart = pointOnStrokeTrace(trace, nextStep.strokeStartProgress);
+  const closeStarts = distance(currentEnd, nextStart) <= Math.max(42, trace.bounds.height * 0.1);
+  const shortMarks = currentLength <= trace.bounds.height * 0.34 && nextLength <= trace.bounds.height * 0.34;
+
+  if (closeStarts && shortMarks) {
+    return true;
+  }
+
+  const currentSegment = strokeSegmentForRange(trace, currentStep);
+  const nextSegment = strokeSegmentForRange(trace, nextStep);
+  if (!currentSegment || !nextSegment) {
+    return false;
+  }
+
+  const longEnough = currentLength >= trace.bounds.height * 0.3 && nextLength >= trace.bounds.height * 0.3;
+  const visuallyClose = minimumPolylineDistance(currentSegment.points, nextSegment.points) <= Math.max(24, trace.bounds.height * 0.16);
+  const similarlyDirected = directionSimilarity(currentSegment.points, nextSegment.points) >= 0.9;
+
+  return longEnough && visuallyClose && similarlyDirected;
+}
+
+export function requiresFreshTouchForStrokeTransition(
+  trace: StrokeTrace,
+  currentStep: Pick<StrokeStepRange, "characterIndex" | "strokeIndex" | "strokeStartProgress" | "strokeEndProgress">,
+  nextStep: Pick<StrokeStepRange, "characterIndex" | "strokeIndex" | "strokeStartProgress" | "strokeEndProgress">,
+  requireEveryStroke = false,
+) {
+  return requireEveryStroke || requiresFreshTouchForAdjacentStroke(trace, currentStep, nextStep);
+}
+
 export function closestProgressOnStrokeTrace(
   trace: StrokeTrace,
   point: Point,
+  options: ClosestProgressOptions = {},
 ): StrokeTraceProjection {
   const fallback = trace.segments[0] ?? {
     character: "",
@@ -258,19 +466,37 @@ export function closestProgressOnStrokeTrace(
   };
 
   for (const segment of trace.segments) {
+    const isCandidateSegment =
+      (options.characterIndex === undefined || options.characterIndex === segment.characterIndex) &&
+      (options.strokeIndex === undefined || options.strokeIndex === segment.strokeIndex);
     offset += trace.holdLength;
+
+    if (!isCandidateSegment) {
+      offset += segment.length;
+      continue;
+    }
 
     if (segment.points.length === 1) {
       const candidateDistance = distance(point, segment.points[0]);
       if (candidateDistance < closest.distance) {
-        closest = {
-          progress: offset / trace.totalLength,
-          point: segment.points[0],
-          distance: candidateDistance,
-          character: segment.character,
-          characterIndex: segment.characterIndex,
-          strokeIndex: segment.strokeIndex,
-        };
+        const candidate = clampProjectionToProgressWindow(
+          trace,
+          point,
+          {
+            progress: offset / trace.totalLength,
+            point: segment.points[0],
+            distance: candidateDistance,
+            character: segment.character,
+            characterIndex: segment.characterIndex,
+            strokeIndex: segment.strokeIndex,
+          },
+          options.minProgress,
+          options.maxProgress,
+        );
+
+        if (candidate.distance < closest.distance) {
+          closest = candidate;
+        }
       }
     }
 
@@ -280,16 +506,24 @@ export function closestProgressOnStrokeTrace(
       const to = segment.points[index];
       const segmentDistance = distance(from, to);
       const projection = closestPointOnSegment(point, from, to);
-
-      if (projection.distance < closest.distance) {
-        closest = {
-          progress: (offset + segmentOffset + segmentDistance * projection.ratio) / trace.totalLength,
+      const rawProgress = (offset + segmentOffset + segmentDistance * projection.ratio) / trace.totalLength;
+      const candidate = clampProjectionToProgressWindow(
+        trace,
+        point,
+        {
+          progress: rawProgress,
           point: projection.point,
           distance: projection.distance,
           character: segment.character,
           characterIndex: segment.characterIndex,
           strokeIndex: segment.strokeIndex,
-        };
+        },
+        options.minProgress,
+        options.maxProgress,
+      );
+
+      if (candidate.distance < closest.distance) {
+        closest = candidate;
       }
 
       segmentOffset += segmentDistance;

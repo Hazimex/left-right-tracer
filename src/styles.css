@@ -145,6 +145,10 @@ button {
   box-shadow: 0 1px 5px rgba(45, 43, 39, 0.09);
 }
 
+.toolbar-fullscreen {
+  flex: 0 0 auto;
+}
+
 .icon-button.primary {
   color: #ffffff;
   background: #496b64;
@@ -160,16 +164,20 @@ button {
 
 .metrics div {
   display: grid;
-  gap: 3px;
-  min-height: 56px;
-  padding: 8px 14px;
+  gap: 2px;
+  min-height: 38px;
+  padding: 5px 12px;
   background: rgba(255, 255, 255, 0.44);
 }
 
 .metrics strong {
-  font-size: 19px;
+  font-size: 15px;
   line-height: 1;
   white-space: nowrap;
+}
+
+.metric-distance {
+  position: relative;
 }
 
 .metrics div:last-child {
@@ -177,7 +185,7 @@ button {
 }
 
 .metrics div:last-child strong {
-  font-size: 15px;
+  font-size: 13px;
 }
 
 .trace-canvas {
@@ -220,11 +228,11 @@ button {
   }
 
   .metrics div {
-    min-height: 50px;
-    padding: 7px 10px;
+    min-height: 36px;
+    padding: 5px 8px;
   }
 
   .metrics strong {
-    font-size: 16px;
+    font-size: 14px;
   }
 }

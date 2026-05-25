@@ -6,23 +6,26 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "tsc && vite build",
+    "generate:kanji": "node scripts/generate-kanji-stroke-data.mjs",
     "test": "vitest run",
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "lucide-react": "^0.468.0",
     "react": "^19.2.1",
-    "react-dom": "^19.2.1",
-    "lucide-react": "^0.468.0"
+    "react-dom": "^19.2.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.57.0",
-    "@vitejs/plugin-react": "^5.1.1",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "fast-xml-parser": "^5.8.0",
+    "jsdom": "^27.2.0",
+    "svg-path-properties": "^2.0.2",
     "typescript": "^5.9.3",
     "vite": "^7.2.4",
-    "vitest": "^4.0.14",
-    "jsdom": "^27.2.0"
+    "vitest": "^4.0.14"
   }
 }

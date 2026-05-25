@@ -13,6 +13,7 @@ describe("tracing math", () => {
     mode: "polygon",
     polygonSides: 4,
     circleOffsetDegrees: 90,
+    autoReverseEveryLaps: 5,
     lapDurationMs: 1_000,
     directions: {
       left: 1,
@@ -83,6 +84,23 @@ describe("tracing math", () => {
     expect(right.y).toBeCloseTo(expected.y);
   });
 
+  it("automatically reverses geometric tracing every configured number of laps", () => {
+    const center = { x: 0, y: 0 };
+    const radius = 10;
+    const reverseSettings: TraceSettings = {
+      ...settings,
+      autoReverseEveryLaps: 5,
+    };
+
+    const firstBlock = getTargetPoint("right", 250, reverseSettings, center, radius);
+    const reversedBlock = getTargetPoint("right", 5_250, reverseSettings, center, radius);
+    const nextForwardBlock = getTargetPoint("right", 10_250, reverseSettings, center, radius);
+
+    expect(firstBlock.phaseProgress).toBeCloseTo(0.25);
+    expect(reversedBlock.phaseProgress).toBeCloseTo(0.75);
+    expect(nextForwardBlock.phaseProgress).toBeCloseTo(0.25);
+  });
+
   it("applies independent speed multipliers per hand", () => {
     const speedSettings: TraceSettings = {
       ...settings,
@@ -95,6 +113,43 @@ describe("tracing math", () => {
 
     expect(right.x).toBeCloseTo(expected.x);
     expect(right.y).toBeCloseTo(expected.y);
+  });
+
+  it("supports different geometric modes per hand", () => {
+    const mixedSettings: TraceSettings = {
+      ...settings,
+      mode: "polygon",
+      pathModes: {
+        left: "circle",
+        right: "polygon",
+      },
+    };
+    const center = { x: 0, y: 0 };
+    const radius = 10;
+    const left = getTargetPoint("left", 0, mixedSettings, center, radius);
+    const right = getTargetPoint("right", 0, mixedSettings, center, radius);
+
+    expect(left.x).toBeCloseTo(0);
+    expect(left.y).toBeCloseTo(10);
+    expect(right.x).toBeCloseTo(0);
+    expect(right.y).toBeCloseTo(-10);
+  });
+
+  it("supports different polygon side counts per hand", () => {
+    const sideSettings: TraceSettings = {
+      ...settings,
+      polygonSidesBySide: {
+        left: 5,
+        right: 4,
+      },
+    };
+    const center = { x: 0, y: 0 };
+    const radius = 10;
+    const left = getTargetPoint("left", 0, sideSettings, center, radius);
+    const expected = pointOnRegularPolygon(5, 0.2, center, radius);
+
+    expect(left.x).toBeCloseTo(expected.x);
+    expect(left.y).toBeCloseTo(expected.y);
   });
 
   it("interpolates along custom polygon vertices", () => {

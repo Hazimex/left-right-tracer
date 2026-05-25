@@ -1,4 +1,5 @@
-export type TraceMode = "polygon" | "circle" | "kana";
+export type TraceMode = "polygon" | "circle" | "kana" | "kanji-grade1-2";
+export type GeometricTraceMode = "polygon" | "circle";
 export type HandSide = "left" | "right";
 export type Direction = 1 | -1;
 
@@ -9,8 +10,11 @@ export type Point = {
 
 export type TraceSettings = {
   mode: TraceMode;
+  pathModes?: Record<HandSide, GeometricTraceMode>;
   polygonSides: number;
+  polygonSidesBySide?: Record<HandSide, number>;
   circleOffsetDegrees: number;
+  autoReverseEveryLaps: number;
   lapDurationMs: number;
   directions: Record<HandSide, Direction>;
   speedMultipliers: Record<HandSide, number>;
@@ -23,7 +27,6 @@ export type TargetPoint = Point & {
 };
 
 const TAU = Math.PI * 2;
-
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -42,9 +45,13 @@ export function normalizeElapsed(elapsedTime: number, lapDurationMs: number) {
 }
 
 function progressForSide(side: HandSide, elapsedTime: number, settings: TraceSettings) {
-  const speed = clamp(settings.speedMultipliers[side] ?? 1, 0.25, 2);
-  const direction = settings.mode === "kana" ? 1 : settings.directions[side] ?? 1;
+  const speed = clamp(settings.speedMultipliers[side] ?? 1, 0.1, 2);
+  const isStrokeMode = settings.mode === "kana" || settings.mode === "kanji-grade1-2";
   const { lapIndex, progress } = normalizeElapsed(elapsedTime * speed, settings.lapDurationMs);
+  const autoReverseEveryLaps = Math.max(1, Math.round(settings.autoReverseEveryLaps ?? 5));
+  const reverseBlock = Math.floor(lapIndex / autoReverseEveryLaps) % 2 === 1;
+  const autoDirection = isStrokeMode || !reverseBlock ? 1 : -1;
+  const direction = isStrokeMode ? 1 : (settings.directions[side] ?? 1) * autoDirection;
   const directedProgress = direction === 1 ? progress : (1 - progress) % 1;
 
   return {
@@ -52,6 +59,18 @@ function progressForSide(side: HandSide, elapsedTime: number, settings: TraceSet
     progress: directedProgress,
     rawProgress: progress,
   };
+}
+
+export function geometricModeForSide(settings: TraceSettings, side: HandSide): GeometricTraceMode {
+  if (settings.mode === "circle" || settings.mode === "polygon") {
+    return settings.pathModes?.[side] ?? settings.mode;
+  }
+
+  return settings.pathModes?.[side] ?? "polygon";
+}
+
+export function polygonSidesForSide(settings: TraceSettings, side: HandSide): number {
+  return settings.polygonSidesBySide?.[side] ?? settings.polygonSides;
 }
 
 export function regularPolygonVertices(
@@ -137,13 +156,16 @@ export function getTargetPoint(
   let phaseProgress = progress;
   let point: Point;
 
-  if (settings.mode === "polygon") {
-    const leftOffset = startOffset ?? (side === "left" ? 1 / settings.polygonSides : 0);
+  const geometricMode = geometricModeForSide(settings, side);
+
+  if (geometricMode === "polygon") {
+    const polygonSides = polygonSidesForSide(settings, side);
+    const leftOffset = startOffset ?? (side === "left" ? 1 / polygonSides : 0);
     phaseProgress = (progress + leftOffset) % 1;
     point = polygonVertices
       ? pointOnPolygonPath(polygonVertices, phaseProgress)
-      : pointOnRegularPolygon(settings.polygonSides, phaseProgress, center, radius);
-  } else if (settings.mode === "circle") {
+      : pointOnRegularPolygon(polygonSides, phaseProgress, center, radius);
+  } else if (geometricMode === "circle") {
     const circleOffset = startOffset ?? (side === "left" ? settings.circleOffsetDegrees / 360 : 0);
     phaseProgress = (progress + circleOffset) % 1;
     point = pointOnCircle(phaseProgress, center, radius);

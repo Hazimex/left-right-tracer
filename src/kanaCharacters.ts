@@ -1,17 +1,20 @@
 import type { StrokeGlyph } from "./kanaTrace";
 
-export type KanaCharactersBySide = Record<"left" | "right", string>;
+export type StrokeCharactersBySide = Record<"left" | "right", string>;
+export type KanaCharactersBySide = StrokeCharactersBySide;
 
-export function kanaCharactersFromStrokeData(glyphs: Record<string, StrokeGlyph>): string[] {
+export function strokeCharactersFromData(glyphs: Record<string, StrokeGlyph>): string[] {
   return Object.keys(glyphs);
 }
+
+export const kanaCharactersFromStrokeData = strokeCharactersFromData;
 
 export function pickDifferentKanaCharacters(
   glyphs: Record<string, StrokeGlyph>,
   random = Math.random,
-  previous?: KanaCharactersBySide,
-): KanaCharactersBySide {
-  const characters = kanaCharactersFromStrokeData(glyphs);
+  previous?: StrokeCharactersBySide,
+): StrokeCharactersBySide {
+  const characters = strokeCharactersFromData(glyphs);
   const first = characters[0] ?? "";
   const second = characters[1] ?? first;
   const left = characters[Math.floor(random() * characters.length)] ?? first;
@@ -37,4 +40,20 @@ export function pickDifferentKanaCharacters(
   }
 
   return { left, right };
+}
+
+export function pickNextKanaCharacter(
+  glyphs: Record<string, StrokeGlyph>,
+  current: StrokeCharactersBySide,
+  side: keyof StrokeCharactersBySide,
+  random = Math.random,
+): string {
+  const characters = strokeCharactersFromData(glyphs);
+  const otherSide = side === "left" ? "right" : "left";
+  const candidates = characters.filter(
+    (character) => character !== current[side] && character !== current[otherSide],
+  );
+  const pool = candidates.length > 0 ? candidates : characters.filter((character) => character !== current[otherSide]);
+
+  return pool[Math.floor(random() * pool.length)] ?? current[side];
 }

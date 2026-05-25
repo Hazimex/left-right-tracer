@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { KANJI_GRADE_1_AND_2_STROKE_DATA } from "../src/kanjiGrade1And2StrokeData";
 import { KANA_STROKE_DATA } from "../src/kanaStrokeData";
 import {
   buildStrokeTrace,
   closestProgressOnStrokeTrace,
+  filterCanonicalMedianStrokes,
   filterVisibleMedianStrokes,
   pointOnStrokeTrace,
+  requiresFreshTouchForAdjacentStroke,
+  requiresFreshTouchForStrokeTransition,
+  strokeStepRanges,
   type StrokeTrace,
 } from "../src/kanaTrace";
-import { pickDifferentKanaCharacters } from "../src/kanaCharacters";
+import { pickDifferentKanaCharacters, pickNextKanaCharacter } from "../src/kanaCharacters";
 
 describe("kana tracing", () => {
   it("filters duplicate medians that start outside the visible coordinate area", () => {
@@ -25,6 +30,12 @@ describe("kana tracing", () => {
     expect(filterVisibleMedianStrokes(strokes)).toEqual([strokes[1]]);
   });
 
+  it("removes alternate kana stroke variants that would add extra stroke-order steps", () => {
+    expect(filterCanonicalMedianStrokes("す", KANA_STROKE_DATA["す"].strokes)).toHaveLength(2);
+    expect(filterCanonicalMedianStrokes("ず", KANA_STROKE_DATA["ず"].strokes)).toHaveLength(4);
+    expect(filterCanonicalMedianStrokes("の", KANA_STROKE_DATA["の"].strokes)).toHaveLength(1);
+  });
+
   it("lays out a hiragana character inside the requested side bounds", () => {
     const bounds = { x: 20, y: 40, width: 420, height: 180 };
     const trace = buildStrokeTrace("あ", KANA_STROKE_DATA, bounds);
@@ -32,6 +43,32 @@ describe("kana tracing", () => {
     expect(trace.segments.length).toBeGreaterThan(0);
     expect(trace.word).toHaveLength(1);
     for (const segment of trace.segments) {
+      for (const point of segment.points) {
+        expect(point.x).toBeGreaterThanOrEqual(bounds.x);
+        expect(point.x).toBeLessThanOrEqual(bounds.x + bounds.width);
+        expect(point.y).toBeGreaterThanOrEqual(bounds.y);
+        expect(point.y).toBeLessThanOrEqual(bounds.y + bounds.height);
+      }
+    }
+  });
+
+  it("includes generated KanjiVG stroke data for grade 1 and 2 kanji", () => {
+    expect(Object.keys(KANJI_GRADE_1_AND_2_STROKE_DATA)).toHaveLength(240);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["一"].strokes).toHaveLength(1);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["川"].strokes).toHaveLength(3);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["森"].strokes.length).toBeGreaterThan(0);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["読"].strokes.length).toBeGreaterThan(0);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["一"].source).toBe("KanjiVG CC BY-SA 3.0");
+  });
+
+  it("lays out generated kanji stroke data through the shared trace builder", () => {
+    const bounds = { x: 20, y: 40, width: 420, height: 180 };
+    const trace = buildStrokeTrace("一", KANJI_GRADE_1_AND_2_STROKE_DATA, bounds);
+
+    expect(trace.segments.length).toBeGreaterThan(0);
+    expect(trace.word).toBe("一");
+    for (const segment of trace.segments) {
+      expect(segment.length).toBeGreaterThan(0);
       for (const point of segment.points) {
         expect(point.x).toBeGreaterThanOrEqual(bounds.x);
         expect(point.x).toBeLessThanOrEqual(bounds.x + bounds.width);
@@ -78,6 +115,44 @@ describe("kana tracing", () => {
     expect(target.isHolding).toBe(true);
   });
 
+  it("targets the next stroke when progress is advanced to the next stroke start", () => {
+    const trace: StrokeTrace = {
+      word: "てすと",
+      holdLength: 10,
+      totalLength: 220,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "て",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 0, y: 0 },
+            { x: 100, y: 0 },
+          ],
+          length: 100,
+        },
+        {
+          character: "す",
+          characterIndex: 1,
+          strokeIndex: 0,
+          points: [
+            { x: 0, y: 80 },
+            { x: 100, y: 80 },
+          ],
+          length: 100,
+        },
+      ],
+    };
+
+    const ranges = strokeStepRanges(trace);
+    const target = pointOnStrokeTrace(trace, ranges[1].strokeStartProgress);
+
+    expect(target.character).toBe("す");
+    expect(target.strokeIndex).toBe(0);
+    expect(target.isHolding).toBe(true);
+  });
+
   it("picks different random characters for left and right", () => {
     const pair = pickDifferentKanaCharacters(KANA_STROKE_DATA, () => 0);
     const knownCharacters = Object.keys(KANA_STROKE_DATA);
@@ -93,6 +168,14 @@ describe("kana tracing", () => {
 
     expect(next).not.toEqual(previous);
     expect(next.left).not.toBe(next.right);
+  });
+
+  it("picks a new character for only the completed side", () => {
+    const current = { left: "あ", right: "い" };
+    const nextLeft = pickNextKanaCharacter(KANA_STROKE_DATA, current, "left", () => 0);
+
+    expect(nextLeft).not.toBe(current.left);
+    expect(nextLeft).not.toBe(current.right);
   });
 
   it("projects a user point onto the matching stroke progress", () => {
@@ -130,5 +213,174 @@ describe("kana tracing", () => {
     expect(projection.distance).toBeCloseTo(3);
     expect(projection.progress).toBeCloseTo(60 / 220);
     expect(projection.character).toBe("て");
+  });
+
+  it("can constrain projection to the active stroke order step", () => {
+    const trace: StrokeTrace = {
+      word: "てすと",
+      holdLength: 10,
+      totalLength: 220,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "て",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 0, y: 0 },
+            { x: 100, y: 0 },
+          ],
+          length: 100,
+        },
+        {
+          character: "す",
+          characterIndex: 1,
+          strokeIndex: 0,
+          points: [
+            { x: 0, y: 80 },
+            { x: 100, y: 80 },
+          ],
+          length: 100,
+        },
+      ],
+    };
+
+    const unconstrained = closestProgressOnStrokeTrace(trace, { x: 0, y: 80 });
+    const constrained = closestProgressOnStrokeTrace(trace, { x: 0, y: 80 }, { characterIndex: 0, strokeIndex: 0 });
+
+    expect(unconstrained.character).toBe("す");
+    expect(constrained.character).toBe("て");
+    expect(constrained.progress).toBeLessThan(strokeStepRanges(trace)[1].holdStartProgress);
+  });
+
+  it("limits projection to a local progress window", () => {
+    const trace: StrokeTrace = {
+      word: "て",
+      holdLength: 10,
+      totalLength: 110,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "て",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 0, y: 0 },
+            { x: 100, y: 0 },
+          ],
+          length: 100,
+        },
+      ],
+    };
+
+    const projection = closestProgressOnStrokeTrace(trace, { x: 90, y: 0 }, { maxProgress: 20 / 110 });
+
+    expect(projection.progress).toBeCloseTo(20 / 110);
+    expect(projection.point.x).toBeCloseTo(10);
+  });
+
+  it("requires a fresh touch for adjacent long strokes that are close and parallel", () => {
+    const trace: StrokeTrace = {
+      word: "耳",
+      holdLength: 10,
+      totalLength: 220,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "耳",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 20, y: 60 },
+            { x: 180, y: 60 },
+          ],
+          length: 160,
+        },
+        {
+          character: "耳",
+          characterIndex: 0,
+          strokeIndex: 1,
+          points: [
+            { x: 20, y: 40 },
+            { x: 180, y: 40 },
+          ],
+          length: 160,
+        },
+      ],
+    };
+
+    const ranges = strokeStepRanges(trace);
+
+    expect(requiresFreshTouchForAdjacentStroke(trace, ranges[0], ranges[1])).toBe(true);
+  });
+
+  it("does not require a fresh touch for separated long strokes", () => {
+    const trace: StrokeTrace = {
+      word: "大",
+      holdLength: 10,
+      totalLength: 220,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "大",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 20, y: 80 },
+            { x: 180, y: 80 },
+          ],
+          length: 160,
+        },
+        {
+          character: "大",
+          characterIndex: 0,
+          strokeIndex: 1,
+          points: [
+            { x: 30, y: 20 },
+            { x: 170, y: 20 },
+          ],
+          length: 140,
+        },
+      ],
+    };
+
+    const ranges = strokeStepRanges(trace);
+
+    expect(requiresFreshTouchForAdjacentStroke(trace, ranges[0], ranges[1])).toBe(false);
+  });
+
+  it("can require a fresh touch for every kanji stroke transition", () => {
+    const trace: StrokeTrace = {
+      word: "大",
+      holdLength: 10,
+      totalLength: 220,
+      bounds: { x: 0, y: 0, width: 200, height: 100 },
+      segments: [
+        {
+          character: "大",
+          characterIndex: 0,
+          strokeIndex: 0,
+          points: [
+            { x: 20, y: 80 },
+            { x: 180, y: 80 },
+          ],
+          length: 160,
+        },
+        {
+          character: "大",
+          characterIndex: 0,
+          strokeIndex: 1,
+          points: [
+            { x: 30, y: 20 },
+            { x: 170, y: 20 },
+          ],
+          length: 140,
+        },
+      ],
+    };
+    const ranges = strokeStepRanges(trace);
+
+    expect(requiresFreshTouchForStrokeTransition(trace, ranges[0], ranges[1], false)).toBe(false);
+    expect(requiresFreshTouchForStrokeTransition(trace, ranges[0], ranges[1], true)).toBe(true);
   });
 });
