@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   distance,
+  directionPreviewForSide,
   getTargetPoint,
   pointOnCircle,
   pointOnPolygonPath,
@@ -99,6 +100,22 @@ describe("tracing math", () => {
     expect(firstBlock.phaseProgress).toBeCloseTo(0.25);
     expect(reversedBlock.phaseProgress).toBeCloseTo(0.75);
     expect(nextForwardBlock.phaseProgress).toBeCloseTo(0.25);
+  });
+
+  it("reports when the next lap will switch into auto reverse", () => {
+    const previewBeforeReverse = directionPreviewForSide("right", 4_250, settings);
+    const previewAfterReverse = directionPreviewForSide("right", 5_250, settings);
+    const previewBeforeForward = directionPreviewForSide("right", 9_250, settings);
+    const previewBeforeSecondReverse = directionPreviewForSide("right", 14_250, settings);
+
+    expect(previewBeforeReverse.isLastLapBeforeAutoReverse).toBe(true);
+    expect(previewBeforeReverse.nextDirection).toBe(-1);
+    expect(previewAfterReverse.isLastLapBeforeAutoReverse).toBe(false);
+    expect(previewAfterReverse.currentDirection).toBe(-1);
+    expect(previewBeforeForward.isLastLapBeforeAutoReverse).toBe(true);
+    expect(previewBeforeForward.nextDirection).toBe(1);
+    expect(previewBeforeSecondReverse.isLastLapBeforeAutoReverse).toBe(true);
+    expect(previewBeforeSecondReverse.nextDirection).toBe(-1);
   });
 
   it("applies independent speed multipliers per hand", () => {

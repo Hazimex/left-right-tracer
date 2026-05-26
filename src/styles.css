@@ -109,6 +109,12 @@ button {
   gap: 6px;
 }
 
+.digit-memory-controls .digit-memory-judge {
+  color: #ffffff;
+  background: #496b64;
+  box-shadow: 0 1px 5px rgba(45, 43, 39, 0.12);
+}
+
 .control-group button,
 .control-group select,
 .icon-button {

@@ -20,9 +20,12 @@ import {
   pickNextKanaCharacter,
   type StrokeCharactersBySide,
 } from "./kanaCharacters";
+import type { DigitRecognitionResult } from "./digitRecognition";
+import { recognizeMemoryDigitSequence } from "./onnxDigitRecognition";
 import {
   clamp,
   distance,
+  directionPreviewForSide,
   geometricModeForSide,
   getTargetPoint,
   type HandSide,
@@ -87,6 +90,22 @@ type StartHit = {
   point: Point;
   distance: number;
 };
+type DigitMemoryPhase = "showing" | "input" | "result";
+type DigitMemoryResult = DigitRecognitionResult & {
+  isCorrect: boolean;
+};
+type DigitMemoryState = {
+  phase: DigitMemoryPhase;
+  prompts: Record<HandSide, string>;
+  revealStartedAt: number;
+  strokes: Record<HandSide, Point[][]>;
+  results: Record<HandSide, DigitMemoryResult | null>;
+};
+type DigitStrokeDrag = {
+  pointerId: number;
+  side: HandSide;
+  strokeIndex: number;
+};
 
 const INITIAL_SETTINGS: TraceSettings = {
   mode: "polygon",
@@ -114,8 +133,11 @@ const INITIAL_SETTINGS: TraceSettings = {
 
 const SIDES: HandSide[] = ["left", "right"];
 const POLYGON_SIDE_OPTIONS = [3, 4, 5, 6, 7, 8];
+const SHAPE_OPTIONS = [...POLYGON_SIDE_OPTIONS.map((sides) => ({ label: `${sides}角形`, value: `polygon-${sides}` })), {
+  label: "円",
+  value: "circle",
+}] as const;
 const SPEED_OPTIONS = [0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.625, 0.75, 1, 1.25, 1.5, 1.75, 2];
-const CIRCLE_OFFSET_OPTIONS = Array.from({ length: 71 }, (_, index) => (index + 1) * 5);
 const AUTO_REVERSE_LAP_OPTIONS = Array.from({ length: 10 }, (_, index) => index + 1);
 const VERTEX_HANDLE_RADIUS = 17;
 const START_HANDLE_RADIUS = 22;
@@ -125,11 +147,15 @@ const INITIAL_KANA_PROGRESS = INITIAL_STROKE_PROGRESS;
 const KANA_COMPLETION_PROGRESS = 0.995;
 const KANA_INPUT_LENIENCY = 1.35;
 const STROKE_POINTER_MOVE_EPSILON = 1;
-const TOUCH_MAGNIFIER_RADIUS = 58;
-const TOUCH_MAGNIFIER_SOURCE_RADIUS = 28;
-const TOUCH_MAGNIFIER_DISTANCE = 78;
-const TOUCH_MAGNIFIER_SMOOTHING = 0.02;
-const TOUCH_MAGNIFIER_PANEL_PADDING = 8;
+const TOUCH_MAGNIFIER_WIDTH = 132;
+const TOUCH_MAGNIFIER_HEIGHT = 88;
+const TOUCH_MAGNIFIER_SOURCE_WIDTH = 66;
+const TOUCH_MAGNIFIER_SOURCE_HEIGHT = 44;
+const TOUCH_MAGNIFIER_SOURCE_PADDING = 14;
+const TOUCH_MAGNIFIER_DISTANCE = 118;
+const DIGIT_MEMORY_REVEAL_MS = 2_000;
+const DIGIT_MEMORY_PROMPT_OPTIONS: readonly string[] = "0123456789".split("");
+const DIGIT_MEMORY_PROMPT_FONT = `"Comic Sans MS", "Marker Felt", "Hiragino Maru Gothic ProN", "Yuji Boku", cursive`;
 
 type TraceTargets = Record<HandSide, TargetPoint | StrokeTraceTarget>;
 type KanaTraceCache = {
@@ -275,13 +301,27 @@ function strokeDataForMode(mode: TraceMode): Record<string, StrokeGlyph> {
 }
 
 function labelForStrokeMode(mode: TraceMode) {
+  if (mode === "digit-memory") {
+    return "数字記憶";
+  }
+
   return mode === "kanji-grade1-2" ? "小1・小2漢字" : "ひらがな";
+}
+
+function isDigitMemoryMode(mode: TraceMode) {
+  return mode === "digit-memory";
 }
 
 function labelForGeometricSide(settings: TraceSettings, side: HandSide) {
   const mode = geometricModeForSide(settings, side);
 
   return mode === "polygon" ? `${polygonSidesForSide(settings, side)}角形` : "円";
+}
+
+function shapeSelectionValueForSide(settings: TraceSettings, side: HandSide) {
+  const mode = geometricModeForSide(settings, side);
+
+  return mode === "circle" ? "circle" : `polygon-${polygonSidesForSide(settings, side)}`;
 }
 
 function displaySpeedMultiplier(value: number) {
@@ -299,6 +339,32 @@ function startOffsetsForSettings(
   return {
     left: wrapProgress(customStartOffsets.left ?? defaultStartOffset("left", settings)),
     right: wrapProgress(customStartOffsets.right ?? defaultStartOffset("right", settings)),
+  };
+}
+
+function randomDigitPrompt(random = Math.random) {
+  const length = random() < 0.55 ? 1 : 2;
+  const digits = Array.from({ length }, () => DIGIT_MEMORY_PROMPT_OPTIONS[Math.floor(random() * DIGIT_MEMORY_PROMPT_OPTIONS.length)] ?? "0");
+
+  return digits.join("");
+}
+
+function createDigitMemoryState(now = performance.now(), random = Math.random): DigitMemoryState {
+  return {
+    phase: "showing",
+    prompts: {
+      left: randomDigitPrompt(random),
+      right: randomDigitPrompt(random),
+    },
+    revealStartedAt: now,
+    strokes: {
+      left: [],
+      right: [],
+    },
+    results: {
+      left: null,
+      right: null,
+    },
   };
 }
 
@@ -668,7 +734,7 @@ function getTargets(
 function monitorPanelSize(width: number): Pick<Rect, "width" | "height"> {
   return {
     width: Math.min(208, Math.max(148, width * 0.16)),
-    height: 96,
+    height: 104,
   };
 }
 
@@ -748,6 +814,8 @@ function drawSideMonitor(
   settings: TraceSettings,
   side: HandSide,
   targetProgress: number,
+  reverseTriggerProgress: number,
+  elapsedMs: number,
   rect: Rect,
   polygonPoints: Point[],
   sourceCenter: Point,
@@ -755,14 +823,21 @@ function drawSideMonitor(
   pointerPoint?: Point,
 ) {
   const radius = Math.min(30, rect.width * 0.15, rect.height * 0.26);
-  const miniCenter = { x: rect.x + rect.width / 2, y: rect.y + 54 };
+  const miniCenter = { x: rect.x + rect.width / 2, y: rect.y + 52 };
   const hue = side === "left" ? 184 : 8;
+  const directionPreview = directionPreviewForSide(side, elapsedMs, settings);
+  const previewPulse = 0.5 + 0.5 * Math.sin(elapsedMs / 220);
+  const isReversePreviewActive = directionPreview.isLastLapBeforeAutoReverse;
   const miniPolygonPoints = fitPointsToMiniature(polygonPoints, miniCenter, radius);
   const geometricMode = geometricModeForSide(settings, side);
   const target =
     geometricMode === "polygon"
       ? pointOnPolygonPath(miniPolygonPoints, targetProgress)
       : pointOnCircle(targetProgress, miniCenter, radius);
+  const reverseTriggerPoint =
+    geometricMode === "polygon"
+      ? pointOnPolygonPath(miniPolygonPoints, reverseTriggerProgress)
+      : pointOnCircle(reverseTriggerProgress, miniCenter, radius);
   const pointer =
     pointerPoint === undefined
       ? null
@@ -787,6 +862,23 @@ function drawSideMonitor(
   context.textAlign = "center";
   context.textBaseline = "middle";
   context.fillText(`${side === "left" ? "左手" : "右手"} 現在点`, rect.x + rect.width / 2, rect.y + 14);
+
+  if (isReversePreviewActive) {
+    const badgeWidth = Math.min(rect.width - 20, 82);
+    const badgeHeight = 16;
+    const badgeX = rect.x + rect.width / 2 - badgeWidth / 2;
+    const badgeY = rect.y + rect.height - 24;
+    context.fillStyle = `rgba(214, 128, 39, ${0.18 + previewPulse * 0.24})`;
+    context.strokeStyle = `rgba(189, 101, 18, ${0.3 + previewPulse * 0.34})`;
+    context.lineWidth = 1;
+    context.beginPath();
+    roundedRectPath(context, badgeX, badgeY, badgeWidth, badgeHeight, 8);
+    context.fill();
+    context.stroke();
+    context.fillStyle = `rgba(128, 65, 12, ${0.82 + previewPulse * 0.18})`;
+    context.font = "700 9px system-ui";
+    context.fillText("次で逆回転", rect.x + rect.width / 2, badgeY + badgeHeight / 2 + 0.5);
+  }
 
   context.fillStyle = "rgba(45, 43, 39, 0.32)";
   for (let index = 0; index < 3; index += 1) {
@@ -816,6 +908,21 @@ function drawSideMonitor(
     context.beginPath();
     context.arc(miniCenter.x, miniCenter.y, radius, 0, Math.PI * 2);
     context.stroke();
+  }
+
+  if (isReversePreviewActive) {
+    context.save();
+    context.strokeStyle = `rgba(214, 128, 39, ${0.34 + previewPulse * 0.42})`;
+    context.lineWidth = 2;
+    context.beginPath();
+    context.arc(reverseTriggerPoint.x, reverseTriggerPoint.y, 8 + previewPulse * 3, 0, Math.PI * 2);
+    context.stroke();
+
+    context.fillStyle = `rgba(214, 128, 39, ${0.7 + previewPulse * 0.22})`;
+    context.beginPath();
+    context.arc(reverseTriggerPoint.x, reverseTriggerPoint.y, 3.2, 0, Math.PI * 2);
+    context.fill();
+    context.restore();
   }
 
   context.beginPath();
@@ -968,38 +1075,14 @@ function drawStartHandle(
 }
 
 function clampMagnifierCenter(point: Point, width: number, height: number): Point {
-  const inset = TOUCH_MAGNIFIER_RADIUS + 10;
+  const halfWidth = TOUCH_MAGNIFIER_WIDTH / 2;
+  const halfHeight = TOUCH_MAGNIFIER_HEIGHT / 2;
+  const inset = 10;
 
   return {
-    x: clamp(point.x, inset, width - inset),
-    y: clamp(point.y, inset, height - inset),
+    x: clamp(point.x, halfWidth + inset, width - halfWidth - inset),
+    y: clamp(point.y, halfHeight + inset, height - halfHeight - inset),
   };
-}
-
-function magnifierCandidatePositions(point: Point, side: HandSide, width: number): Point[] {
-  const oppositeSideDirection = side === "left" ? 1 : -1;
-  const openSideDirection = point.x < width / 2 ? 1 : -1;
-  const nearDistance = TOUCH_MAGNIFIER_DISTANCE;
-  const diagonalDistance = TOUCH_MAGNIFIER_DISTANCE * 0.82;
-
-  return [
-    { x: point.x, y: point.y - nearDistance },
-    {
-      x: point.x + oppositeSideDirection * diagonalDistance,
-      y: point.y - TOUCH_MAGNIFIER_DISTANCE * 0.62,
-    },
-    {
-      x: point.x + openSideDirection * diagonalDistance,
-      y: point.y - TOUCH_MAGNIFIER_DISTANCE * 0.48,
-    },
-    { x: point.x + openSideDirection * nearDistance, y: point.y },
-    { x: point.x - openSideDirection * nearDistance, y: point.y },
-    {
-      x: point.x + openSideDirection * diagonalDistance,
-      y: point.y + TOUCH_MAGNIFIER_DISTANCE * 0.48,
-    },
-    { x: point.x, y: point.y + nearDistance },
-  ];
 }
 
 export function circleIntersectsRect(center: Point, radius: number, rect: Rect, padding = 0) {
@@ -1009,78 +1092,36 @@ export function circleIntersectsRect(center: Point, radius: number, rect: Rect, 
   return distance(center, { x: closestX, y: closestY }) <= radius;
 }
 
-function magnifierCandidateScore(point: Point, candidate: Point, side: HandSide, width: number, avoidRects: Rect[]) {
-  const sideBoundary = width / 2;
-  const crossesSide =
-    side === "left"
-      ? candidate.x + TOUCH_MAGNIFIER_RADIUS > sideBoundary
-      : candidate.x - TOUCH_MAGNIFIER_RADIUS < sideBoundary;
-  const panelPenalty = avoidRects.some((rect) =>
-    circleIntersectsRect(candidate, TOUCH_MAGNIFIER_RADIUS, rect, TOUCH_MAGNIFIER_PANEL_PADDING),
-  )
-    ? 10_000
-    : 0;
-  const sidePenalty = crossesSide ? 28 : 0;
-  const verticalPenalty = candidate.y < point.y ? 0 : 16;
-
-  return distance(point, candidate) + panelPenalty + sidePenalty + verticalPenalty;
-}
-
 export function pickMagnifierCandidate(
   point: Point,
-  side: HandSide,
+  _side: HandSide,
   width: number,
   height: number,
-  avoidRects: Rect[] = [],
+  _avoidRects: Rect[] = [],
 ): Point {
-  const inset = TOUCH_MAGNIFIER_RADIUS + 10;
-  const candidates = magnifierCandidatePositions(point, side, width)
-    .map((candidate) => clampMagnifierCenter(candidate, width, height))
-    .filter(
-      (candidate, index, all) =>
-        all.findIndex((other) => distance(other, candidate) < 1) === index &&
-        candidate.x >= inset &&
-        candidate.x <= width - inset &&
-        candidate.y >= inset &&
-        candidate.y <= height - inset,
-    );
-  const nonOverlappingCandidates = candidates.filter(
-    (candidate) =>
-      !avoidRects.some((rect) =>
-        circleIntersectsRect(candidate, TOUCH_MAGNIFIER_RADIUS, rect, TOUCH_MAGNIFIER_PANEL_PADDING),
-      ),
-  );
-  const ranked = (nonOverlappingCandidates.length > 0 ? nonOverlappingCandidates : candidates).sort(
-    (a, b) =>
-      magnifierCandidateScore(point, a, side, width, avoidRects) -
-      magnifierCandidateScore(point, b, side, width, avoidRects),
-  );
-
-  return ranked[0] ?? clampMagnifierCenter({ x: point.x, y: point.y - TOUCH_MAGNIFIER_DISTANCE }, width, height);
+  return clampMagnifierCenter({ x: point.x, y: point.y - TOUCH_MAGNIFIER_DISTANCE }, width, height);
 }
 
 function nextMagnifierCenter(
-  existingPointer: PointerState | undefined,
+  _existingPointer: PointerState | undefined,
   point: Point,
   side: HandSide,
   width: number,
   height: number,
-  avoidRects: Rect[] = [],
 ): Point {
-  const candidate = pickMagnifierCandidate(point, side, width, height, avoidRects);
-  if (!existingPointer) {
-    return candidate;
-  }
+  return pickMagnifierCandidate(point, side, width, height);
+}
 
-  return {
-    x: lerp(existingPointer.magnifierCenter.x, candidate.x, TOUCH_MAGNIFIER_SMOOTHING),
-    y: lerp(existingPointer.magnifierCenter.y, candidate.y, TOUCH_MAGNIFIER_SMOOTHING),
-  };
+export function isPointInsideMagnifierSource(pointerPoint: Point, targetPoint: Point) {
+  return (
+    Math.abs(targetPoint.x - pointerPoint.x) <= TOUCH_MAGNIFIER_SOURCE_WIDTH / 2 + TOUCH_MAGNIFIER_SOURCE_PADDING &&
+    Math.abs(targetPoint.y - pointerPoint.y) <= TOUCH_MAGNIFIER_SOURCE_HEIGHT / 2 + TOUCH_MAGNIFIER_SOURCE_PADDING
+  );
 }
 
 function drawTouchMagnifier(
   context: CanvasRenderingContext2D,
-  canvas: HTMLCanvasElement,
+  sourceCanvas: HTMLCanvasElement,
   pointer: PointerState,
   width: number,
   height: number,
@@ -1089,26 +1130,32 @@ function drawTouchMagnifier(
     return;
   }
 
-  const pixelRatio = canvas.width / Math.max(1, width);
-  const sourceRadius = TOUCH_MAGNIFIER_SOURCE_RADIUS;
-  const lensRadius = TOUCH_MAGNIFIER_RADIUS;
-  const sourceSize = sourceRadius * 2 * pixelRatio;
+  const pixelRatio = sourceCanvas.width / Math.max(1, width);
+  const lensWidth = TOUCH_MAGNIFIER_WIDTH;
+  const lensHeight = TOUCH_MAGNIFIER_HEIGHT;
+  const halfLensWidth = lensWidth / 2;
+  const halfLensHeight = lensHeight / 2;
+  const sourceWidth = TOUCH_MAGNIFIER_SOURCE_WIDTH * pixelRatio;
+  const sourceHeight = TOUCH_MAGNIFIER_SOURCE_HEIGHT * pixelRatio;
   const sourceX = clamp(
-    (pointer.point.x - sourceRadius) * pixelRatio,
+    (pointer.point.x - TOUCH_MAGNIFIER_SOURCE_WIDTH / 2) * pixelRatio,
     0,
-    Math.max(0, canvas.width - sourceSize),
+    Math.max(0, sourceCanvas.width - sourceWidth),
   );
   const sourceY = clamp(
-    (pointer.point.y - sourceRadius) * pixelRatio,
+    (pointer.point.y - TOUCH_MAGNIFIER_SOURCE_HEIGHT / 2) * pixelRatio,
     0,
-    Math.max(0, canvas.height - sourceSize),
+    Math.max(0, sourceCanvas.height - sourceHeight),
   );
   const center = clampMagnifierCenter(pointer.magnifierCenter, width, height);
+  const lensX = center.x - halfLensWidth;
+  const lensY = center.y - halfLensHeight;
+  const lensRadius = 12;
   const hue = pointer.side === "left" ? 184 : 8;
 
   context.save();
-  context.strokeStyle = `hsla(${hue}, 48%, 34%, 0.28)`;
-  context.lineWidth = 2;
+  context.strokeStyle = `hsla(${hue}, 48%, 34%, 0.18)`;
+  context.lineWidth = 1.5;
   context.beginPath();
   context.moveTo(pointer.point.x, pointer.point.y);
   context.lineTo(center.x, center.y);
@@ -1121,26 +1168,26 @@ function drawTouchMagnifier(
   context.shadowOffsetY = 8;
   context.fillStyle = "rgba(255, 255, 255, 0.92)";
   context.beginPath();
-  context.arc(center.x, center.y, lensRadius + 4, 0, Math.PI * 2);
+  roundedRectPath(context, lensX - 4, lensY - 4, lensWidth + 8, lensHeight + 8, lensRadius + 4);
   context.fill();
   context.restore();
 
   context.save();
   context.beginPath();
-  context.arc(center.x, center.y, lensRadius, 0, Math.PI * 2);
+  roundedRectPath(context, lensX, lensY, lensWidth, lensHeight, lensRadius);
   context.clip();
   context.fillStyle = "#f7f3ea";
-  context.fillRect(center.x - lensRadius, center.y - lensRadius, lensRadius * 2, lensRadius * 2);
+  context.fillRect(lensX, lensY, lensWidth, lensHeight);
   context.drawImage(
-    canvas,
+    sourceCanvas,
     sourceX,
     sourceY,
-    sourceSize,
-    sourceSize,
-    center.x - lensRadius,
-    center.y - lensRadius,
-    lensRadius * 2,
-    lensRadius * 2,
+    sourceWidth,
+    sourceHeight,
+    lensX,
+    lensY,
+    lensWidth,
+    lensHeight,
   );
   context.restore();
 
@@ -1148,16 +1195,153 @@ function drawTouchMagnifier(
   context.strokeStyle = "rgba(255, 255, 255, 0.95)";
   context.lineWidth = 4;
   context.beginPath();
-  context.arc(center.x, center.y, lensRadius, 0, Math.PI * 2);
+  roundedRectPath(context, lensX, lensY, lensWidth, lensHeight, lensRadius);
   context.stroke();
   context.strokeStyle = `hsla(${hue}, 58%, 34%, 0.72)`;
   context.lineWidth = 2;
   context.stroke();
   context.fillStyle = `hsla(${hue}, 68%, 42%, 0.9)`;
   context.beginPath();
-  context.arc(center.x, center.y, 3.5, 0, Math.PI * 2);
+  context.arc(center.x, center.y, 3.2, 0, Math.PI * 2);
   context.fill();
   context.restore();
+}
+
+function reverseTriggerPointForSide(
+  settings: TraceSettings,
+  side: HandSide,
+  center: Point,
+  radius: number,
+  polygonPoints: Point[],
+  startOffset: number,
+) {
+  return geometricModeForSide(settings, side) === "polygon"
+    ? pointOnPolygonPath(polygonPoints, startOffset)
+    : pointOnCircle(startOffset, center, radius);
+}
+
+function drawReverseTriggerPoint(
+  context: CanvasRenderingContext2D,
+  point: Point,
+  hue: number,
+  elapsedMs: number,
+) {
+  const pulse = 0.5 + 0.5 * Math.sin(elapsedMs / 220);
+
+  context.save();
+  context.strokeStyle = `rgba(214, 128, 39, ${0.34 + pulse * 0.46})`;
+  context.fillStyle = `rgba(214, 128, 39, ${0.56 + pulse * 0.28})`;
+  context.lineWidth = 3;
+  context.beginPath();
+  context.arc(point.x, point.y, 13 + pulse * 5, 0, Math.PI * 2);
+  context.stroke();
+  context.beginPath();
+  context.arc(point.x, point.y, 4.4 + pulse * 1.6, 0, Math.PI * 2);
+  context.fill();
+  context.strokeStyle = `hsla(${hue}, 72%, 28%, ${0.18 + pulse * 0.22})`;
+  context.lineWidth = 2;
+  context.beginPath();
+  context.arc(point.x, point.y, 22 + pulse * 7, 0, Math.PI * 2);
+  context.stroke();
+  context.restore();
+}
+
+function digitMemoryBoundsForSide(side: HandSide, width: number, height: number): Rect {
+  const sideWidth = width / 2;
+  const x = side === "left" ? 18 : sideWidth + 18;
+  const top = Math.max(48, height * 0.1);
+
+  return {
+    x,
+    y: top,
+    width: sideWidth - 36,
+    height: Math.max(160, height - top - 28),
+  };
+}
+
+function drawDigitMemory(
+  context: CanvasRenderingContext2D,
+  digitMemory: DigitMemoryState,
+  pointers: PointerState[],
+  width: number,
+  height: number,
+) {
+  for (const side of SIDES) {
+    const rect = digitMemoryBoundsForSide(side, width, height);
+    const hue = side === "left" ? 184 : 8;
+    const result = digitMemory.results[side];
+    const pointer = pointers.find((item) => item.side === side);
+
+    context.save();
+    context.fillStyle = "rgba(255, 255, 255, 0.36)";
+    context.strokeStyle = `hsla(${hue}, 28%, 42%, 0.22)`;
+    context.lineWidth = 2;
+    context.beginPath();
+    roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 8);
+    context.fill();
+    context.stroke();
+
+    context.fillStyle = "rgba(45, 43, 39, 0.72)";
+    context.font = `700 ${Math.max(18, width * 0.018)}px system-ui`;
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.fillText(side === "left" ? "左手" : "右手", rect.x + rect.width / 2, rect.y + 28);
+
+    if (digitMemory.phase === "showing") {
+      context.fillStyle = `hsla(${hue}, 44%, 28%, 0.9)`;
+      const promptScale = digitMemory.prompts[side].length > 1 ? 0.24 : 0.34;
+      context.font = `800 ${Math.max(78, Math.min(rect.width * promptScale, rect.height * 0.46))}px ${DIGIT_MEMORY_PROMPT_FONT}`;
+      context.fillText(digitMemory.prompts[side], rect.x + rect.width / 2, rect.y + rect.height / 2);
+    } else {
+      context.strokeStyle = `hsla(${hue}, 64%, 34%, 0.82)`;
+      context.lineWidth = Math.max(5, width * 0.006);
+      context.lineCap = "round";
+      context.lineJoin = "round";
+      digitMemory.strokes[side].forEach((stroke) => {
+        if (stroke.length === 0) {
+          return;
+        }
+
+        context.beginPath();
+        stroke.forEach((point, index) => {
+          if (index === 0) {
+            context.moveTo(point.x, point.y);
+          } else {
+            context.lineTo(point.x, point.y);
+          }
+        });
+        context.stroke();
+      });
+
+      context.fillStyle = "rgba(45, 43, 39, 0.42)";
+      context.font = `700 ${Math.max(20, width * 0.02)}px system-ui`;
+      if (digitMemory.strokes[side].length === 0) {
+        context.fillText("ここに書く", rect.x + rect.width / 2, rect.y + rect.height / 2);
+      }
+    }
+
+    if (digitMemory.phase === "result" && result) {
+      const label = result.isCorrect ? "正解" : "もう一度";
+      context.fillStyle = result.isCorrect ? "rgba(37, 124, 78, 0.92)" : "rgba(176, 74, 54, 0.92)";
+      context.font = `800 ${Math.max(22, width * 0.022)}px system-ui`;
+      context.fillText(`${label}  ${result.recognized}`, rect.x + rect.width / 2, rect.y + rect.height - 46);
+      context.fillStyle = "rgba(45, 43, 39, 0.54)";
+      context.font = `700 ${Math.max(14, width * 0.014)}px system-ui`;
+      context.fillText(`正解 ${digitMemory.prompts[side]}`, rect.x + rect.width / 2, rect.y + rect.height - 20);
+    }
+
+    if (pointer) {
+      context.fillStyle = `hsla(${hue}, 72%, 34%, 0.14)`;
+      context.strokeStyle = `hsla(${hue}, 72%, 30%, 0.34)`;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(pointer.point.x, pointer.point.y, 18, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+    }
+
+    context.restore();
+  }
 }
 
 function drawApp(
@@ -1173,6 +1357,7 @@ function drawApp(
   isMagnifierEnabled: boolean,
   strokeCharacters: StrokeCharactersBySide,
   strokeProgress: StrokeProgress,
+  digitMemory: DigitMemoryState,
 ): Metrics {
   const context = canvas.getContext("2d");
   const width = canvas.clientWidth;
@@ -1214,6 +1399,20 @@ function drawApp(
   context.lineTo(width / 2, height);
   context.stroke();
   context.restore();
+
+  if (isDigitMemoryMode(settings.mode)) {
+    drawDigitMemory(context, digitMemory, pointers, width, height);
+
+    if (isMagnifierEnabled) {
+      const magnifierSource = document.createElement("canvas");
+      magnifierSource.width = canvas.width;
+      magnifierSource.height = canvas.height;
+      magnifierSource.getContext("2d")?.drawImage(canvas, 0, 0);
+      pointers.forEach((pointer) => drawTouchMagnifier(context, magnifierSource, pointer, width, height));
+    }
+
+    return metrics;
+  }
 
   if (isStrokeTraceMode(settings.mode)) {
     const strokeTraces = strokeTracesForCanvas(
@@ -1307,6 +1506,16 @@ function drawApp(
       context.restore();
     }
 
+    const directionPreview = directionPreviewForSide(side, elapsedMs, settings);
+    if (!isStartEditing && directionPreview.isLastLapBeforeAutoReverse) {
+      drawReverseTriggerPoint(
+        context,
+        reverseTriggerPointForSide(settings, side, center, radius, polygonPoints[side], startOffsets[side]),
+        hue,
+        elapsedMs,
+      );
+    }
+
     if (pointer) {
       context.save();
       context.strokeStyle = `hsla(${hue}, 54%, 38%, 0.28)`;
@@ -1333,6 +1542,8 @@ function drawApp(
       settings,
       side,
       displayTargetBySide[side].phaseProgress,
+      startOffsets[side],
+      elapsedMs,
       monitorRectForSide(side, centers[side].x, width, height, monitorPositions),
       polygonPoints[side],
       centers[side],
@@ -1342,7 +1553,13 @@ function drawApp(
   }
 
   if (isMagnifierEnabled && editMode === "none") {
-    pointers.forEach((pointer) => drawTouchMagnifier(context, canvas, pointer, width, height));
+    const magnifierSource = document.createElement("canvas");
+    magnifierSource.width = canvas.width;
+    magnifierSource.height = canvas.height;
+    magnifierSource.getContext("2d")?.drawImage(canvas, 0, 0);
+    pointers
+      .filter((pointer) => isPointInsideMagnifierSource(pointer.point, displayTargetBySide[pointer.side]))
+      .forEach((pointer) => drawTouchMagnifier(context, magnifierSource, pointer, width, height));
   }
 
   return metrics;
@@ -1358,6 +1575,7 @@ export function App() {
   const monitorDragRef = useRef<MonitorDrag | null>(null);
   const vertexDragRef = useRef<VertexDrag | null>(null);
   const startDragRef = useRef<StartDrag | null>(null);
+  const digitStrokeDragRef = useRef<Map<number, DigitStrokeDrag>>(new Map());
   const pendingStartIntentsRef = useRef<Map<number, PendingStartIntent>>(new Map());
   const startAtRef = useRef<number | null>(null);
   const pausedAtRef = useRef(0);
@@ -1368,6 +1586,7 @@ export function App() {
   const settingsRef = useRef(INITIAL_SETTINGS);
   const kanaCharactersRef = useRef<KanaCharactersBySide>(pickDifferentKanaCharacters(KANA_STROKE_DATA));
   const kanaProgressRef = useRef<KanaProgress>(INITIAL_KANA_PROGRESS);
+  const digitMemoryRef = useRef<DigitMemoryState>(createDigitMemoryState());
   const lastStatusUpdateRef = useRef(0);
   const [settings, setSettings] = useState<TraceSettings>(INITIAL_SETTINGS);
   const [isRunning, setIsRunning] = useState(false);
@@ -1376,6 +1595,8 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [kanaCharacters, setKanaCharacters] = useState<KanaCharactersBySide>(kanaCharactersRef.current);
   const [kanaProgress, setKanaProgress] = useState<KanaProgress>(INITIAL_KANA_PROGRESS);
+  const [digitMemory, setDigitMemory] = useState<DigitMemoryState>(digitMemoryRef.current);
+  const [isDigitJudging, setIsDigitJudging] = useState(false);
   const [customStartOffsets, setCustomStartOffsets] = useState<CustomStartOffsets>({
     left: null,
     right: null,
@@ -1392,6 +1613,10 @@ export function App() {
   const rightDistanceFeedback = distanceFeedback(metrics.right.distance);
 
   const modeLabel = useMemo(() => {
+    if (isDigitMemoryMode(settings.mode)) {
+      return "数字記憶";
+    }
+
     if (isStrokeTraceMode(settings.mode)) {
       return labelForStrokeMode(settings.mode);
     }
@@ -1412,6 +1637,13 @@ export function App() {
     return leftLabel;
   }, [customStartOffsets, settings]);
   const motionLabel = useMemo(() => {
+    if (isDigitMemoryMode(settings.mode)) {
+      const left = digitMemory.results.left?.recognized ?? "--";
+      const right = digitMemory.results.right?.recognized ?? "--";
+
+      return digitMemory.phase === "result" ? `左${left} / 右${right}` : digitMemory.phase === "showing" ? "記憶" : "入力";
+    }
+
     if (isStrokeTraceMode(settings.mode)) {
       return `左${Math.round(kanaProgress.left * 100)}% / 右${Math.round(kanaProgress.right * 100)}%`;
     }
@@ -1420,7 +1652,8 @@ export function App() {
     const rightDirection = settings.directions.right === 1 ? "順" : "逆";
 
     return `左${leftDirection} ${formatDisplaySpeed(settings.speedMultipliers.left)} / 右${rightDirection} ${formatDisplaySpeed(settings.speedMultipliers.right)}`;
-  }, [kanaProgress.left, kanaProgress.right, settings]);
+  }, [digitMemory.phase, digitMemory.results.left, digitMemory.results.right, kanaProgress.left, kanaProgress.right, settings]);
+  const shouldLockFullscreenGestures = isFullscreen && isStrokeTraceMode(settings.mode);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -1447,6 +1680,10 @@ export function App() {
   }, [kanaProgress]);
 
   useEffect(() => {
+    digitMemoryRef.current = digitMemory;
+  }, [digitMemory]);
+
+  useEffect(() => {
     const fullscreenDocument = document as Document & {
       webkitFullscreenElement?: Element | null;
     };
@@ -1465,7 +1702,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!isFullscreen) {
+    if (!shouldLockFullscreenGestures) {
       return;
     }
 
@@ -1513,7 +1750,7 @@ export function App() {
         target.removeEventListener("gestureend", preventGestureNavigation, { capture: true });
       });
     };
-  }, [isFullscreen]);
+  }, [shouldLockFullscreenGestures]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1553,6 +1790,16 @@ export function App() {
         elapsedRef.current = now - startAtRef.current;
       }
 
+      if (
+        settingsRef.current.mode === "digit-memory" &&
+        digitMemoryRef.current.phase === "showing" &&
+        now - digitMemoryRef.current.revealStartedAt >= DIGIT_MEMORY_REVEAL_MS
+      ) {
+        const nextDigitMemory = { ...digitMemoryRef.current, phase: "input" as const };
+        digitMemoryRef.current = nextDigitMemory;
+        setDigitMemory(nextDigitMemory);
+      }
+
       const canvas = canvasRef.current;
       if (canvas) {
         const nextMetrics = drawApp(
@@ -1568,6 +1815,7 @@ export function App() {
           isMagnifierEnabledRef.current,
           kanaCharactersRef.current,
           kanaProgressRef.current,
+          digitMemoryRef.current,
         );
 
         if (now - lastStatusUpdateRef.current > 100) {
@@ -1601,6 +1849,83 @@ export function App() {
   const resetKanaProgress = () => {
     kanaProgressRef.current = INITIAL_KANA_PROGRESS;
     setKanaProgress(INITIAL_KANA_PROGRESS);
+  };
+
+  const setDigitMemoryState = (next: DigitMemoryState) => {
+    digitMemoryRef.current = next;
+    setDigitMemory(next);
+  };
+
+  const nextDigitMemoryRound = () => {
+    stopAtStart();
+    setDigitMemoryState(createDigitMemoryState(performance.now()));
+  };
+
+  const clearDigitMemoryInput = (side?: HandSide) => {
+    const next = {
+      ...digitMemoryRef.current,
+      phase: "input" as const,
+      strokes: {
+        left: side === "right" ? digitMemoryRef.current.strokes.left : [],
+        right: side === "left" ? digitMemoryRef.current.strokes.right : [],
+      },
+      results: {
+        left: side === "right" ? digitMemoryRef.current.results.left : null,
+        right: side === "left" ? digitMemoryRef.current.results.right : null,
+      },
+    };
+    setDigitMemoryState(next);
+    if (!side) {
+      pointerMapRef.current.clear();
+      digitStrokeDragRef.current.clear();
+      return;
+    }
+
+    for (const [pointerId, pointer] of pointerMapRef.current.entries()) {
+      if (pointer.side === side) {
+        pointerMapRef.current.delete(pointerId);
+      }
+    }
+    for (const [pointerId, drag] of digitStrokeDragRef.current.entries()) {
+      if (drag.side === side) {
+        digitStrokeDragRef.current.delete(pointerId);
+      }
+    }
+  };
+
+  const judgeDigitMemory = async () => {
+    if (isDigitJudging || digitMemoryRef.current.phase === "showing") {
+      return;
+    }
+
+    setIsDigitJudging(true);
+    const current = digitMemoryRef.current;
+
+    try {
+      const [left, right] = await Promise.all([
+        recognizeMemoryDigitSequence(current.prompts.left, current.strokes.left),
+        recognizeMemoryDigitSequence(current.prompts.right, current.strokes.right),
+      ]);
+      const next = {
+        ...current,
+        phase: "result" as const,
+        results: {
+          left: {
+            ...left,
+            isCorrect: left.recognized === current.prompts.left,
+          },
+          right: {
+            ...right,
+            isCorrect: right.recognized === current.prompts.right,
+          },
+        },
+      };
+      setDigitMemoryState(next);
+      pointerMapRef.current.clear();
+      digitStrokeDragRef.current.clear();
+    } finally {
+      setIsDigitJudging(false);
+    }
   };
 
   const advanceKanaCharacter = (side: HandSide) => {
@@ -1772,20 +2097,6 @@ export function App() {
     return getTargets(settingsRef.current, 0, centers, radius, polygonPoints, startOffsets);
   };
 
-  const monitorRectsForCanvas = (canvas: HTMLCanvasElement): Rect[] => {
-    if (isStrokeTraceMode(settingsRef.current.mode)) {
-      return [];
-    }
-
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
-    const { centers } = traceGeometry(width, height);
-
-    return SIDES.map((side) =>
-      monitorRectForSide(side, centers[side].x, width, height, monitorPositionsRef.current),
-    );
-  };
-
   const hitTestStartPoint = (canvas: HTMLCanvasElement, point: Point): StartHit | null => {
     const startPoints = startPointsForCanvas(canvas);
     let closest: StartHit | null = null;
@@ -1846,14 +2157,9 @@ export function App() {
   };
 
   const pendingPointers = (width: number, height: number) => {
-    const { centers } = traceGeometry(width, height);
-    const avoidRects = SIDES.map((side) =>
-      monitorRectForSide(side, centers[side].x, width, height, monitorPositionsRef.current),
-    );
-
     return Array.from(pendingStartIntentsRef.current.values()).map(({ pointerId, point, side }) => ({
       id: pointerId,
-      magnifierCenter: pickMagnifierCandidate(point, side, width, height, avoidRects),
+      magnifierCenter: pickMagnifierCandidate(point, side, width, height),
       pointerType: "touch",
       point,
       side,
@@ -1878,6 +2184,49 @@ export function App() {
     setCustomStartOffset(drag.side, nextOffset);
   };
 
+  const startDigitStroke = (point: Point, side: HandSide, pointerId: number) => {
+    if (digitMemoryRef.current.phase !== "input") {
+      return false;
+    }
+
+    const nextStrokes = {
+      ...digitMemoryRef.current.strokes,
+      [side]: [...digitMemoryRef.current.strokes[side], [point]],
+    };
+    const strokeIndex = nextStrokes[side].length - 1;
+    setDigitMemoryState({
+      ...digitMemoryRef.current,
+      strokes: nextStrokes,
+      results: {
+        left: null,
+        right: null,
+      },
+    });
+    digitStrokeDragRef.current.set(pointerId, { pointerId, side, strokeIndex });
+
+    return true;
+  };
+
+  const moveDigitStroke = (point: Point, pointerId: number) => {
+    const drag = digitStrokeDragRef.current.get(pointerId);
+    if (!drag || digitMemoryRef.current.phase !== "input") {
+      return false;
+    }
+
+    const sideStrokes = digitMemoryRef.current.strokes[drag.side].map((stroke, index) =>
+      index === drag.strokeIndex ? [...stroke, point] : stroke,
+    );
+    setDigitMemoryState({
+      ...digitMemoryRef.current,
+      strokes: {
+        ...digitMemoryRef.current.strokes,
+        [drag.side]: sideStrokes,
+      },
+    });
+
+    return true;
+  };
+
   const updatePointer = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) {
@@ -1899,7 +2248,6 @@ export function App() {
         side,
         canvas.clientWidth,
         canvas.clientHeight,
-        monitorRectsForCanvas(canvas),
       ),
       pointerType: event.pointerType,
       side,
@@ -1914,6 +2262,8 @@ export function App() {
     } catch {
       // Ignore pointers that were not captured or browser implementations without capture support.
     }
+
+    digitStrokeDragRef.current.delete(event.pointerId);
 
     if (monitorDragRef.current?.pointerId === event.pointerId) {
       monitorDragRef.current = null;
@@ -1968,6 +2318,13 @@ export function App() {
     }
 
     const point = pointFromEvent(event, canvas);
+    if (settingsRef.current.mode === "digit-memory") {
+      if (startDigitStroke(point, handFromPoint(point.x, canvas.clientWidth), event.pointerId)) {
+        updatePointer(event);
+      }
+      return;
+    }
+
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const { centers } = traceGeometry(width, height);
@@ -2049,6 +2406,14 @@ export function App() {
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) {
+      return;
+    }
+
+    if (settingsRef.current.mode === "digit-memory") {
+      const point = pointFromEvent(event, canvas);
+      if (moveDigitStroke(point, event.pointerId)) {
+        updatePointer(event);
+      }
       return;
     }
 
@@ -2148,6 +2513,7 @@ export function App() {
     monitorDragRef.current = null;
     vertexDragRef.current = null;
     startDragRef.current = null;
+    digitStrokeDragRef.current.clear();
   };
 
   const resetPractice = () => {
@@ -2155,10 +2521,13 @@ export function App() {
     if (isStrokeTraceMode(settingsRef.current.mode)) {
       resetKanaProgress();
     }
+    if (isDigitMemoryMode(settingsRef.current.mode)) {
+      setDigitMemoryState(createDigitMemoryState(performance.now()));
+    }
   };
 
   const toggleStartEditMode = () => {
-    if (isStrokeTraceMode(settingsRef.current.mode)) {
+    if (isStrokeTraceMode(settingsRef.current.mode) || isDigitMemoryMode(settingsRef.current.mode)) {
       return;
     }
 
@@ -2181,6 +2550,9 @@ export function App() {
       kanaCharactersRef.current = nextCharacters;
       setKanaCharacters(nextCharacters);
       resetKanaProgress();
+    }
+    if (isDigitMemoryMode(mode)) {
+      setDigitMemoryState(createDigitMemoryState(performance.now()));
     }
     setSettings((value) => {
       if (mode === "polygon" || mode === "circle") {
@@ -2218,15 +2590,34 @@ export function App() {
     });
   };
 
-  const setSidePolygonSides = (side: HandSide, sides: number) => {
+  const setSideShape = (side: HandSide, value: string) => {
+    if (value === "circle") {
+      setSidePathMode(side, "circle");
+      return;
+    }
+
+    const [, sideCountText] = value.split("-");
+    const sideCount = Number(sideCountText);
+    if (!Number.isFinite(sideCount)) {
+      return;
+    }
+
     stopAtStart();
-    setSettings((value) => ({
-      ...value,
-      polygonSides: side === "left" ? sides : value.polygonSides,
+    editModeRef.current = "none";
+    setEditMode("none");
+    setSettings((currentValue) => ({
+      ...currentValue,
+      mode: "polygon",
+      pathModes: {
+        left: geometricModeForSide(currentValue, "left"),
+        right: geometricModeForSide(currentValue, "right"),
+        [side]: "polygon",
+      },
+      polygonSides: side === "left" ? sideCount : currentValue.polygonSides,
       polygonSidesBySide: {
-        left: polygonSidesForSide(value, "left"),
-        right: polygonSidesForSide(value, "right"),
-        [side]: sides,
+        left: polygonSidesForSide(currentValue, "left"),
+        right: polygonSidesForSide(currentValue, "right"),
+        [side]: sideCount,
       },
     }));
   };
@@ -2249,6 +2640,10 @@ export function App() {
 
   const maybeAutoStart = (canvas: HTMLCanvasElement) => {
     if (isRunningRef.current) {
+      return;
+    }
+
+    if (isDigitMemoryMode(settingsRef.current.mode)) {
       return;
     }
 
@@ -2320,6 +2715,7 @@ export function App() {
           <button
             className={
               !isStrokeTraceMode(settings.mode) &&
+              !isDigitMemoryMode(settings.mode) &&
               geometricModeForSide(settings, "left") === "polygon" &&
               geometricModeForSide(settings, "right") === "polygon"
                 ? "active"
@@ -2333,6 +2729,7 @@ export function App() {
           <button
             className={
               !isStrokeTraceMode(settings.mode) &&
+              !isDigitMemoryMode(settings.mode) &&
               geometricModeForSide(settings, "left") === "circle" &&
               geometricModeForSide(settings, "right") === "circle"
                 ? "active"
@@ -2357,6 +2754,13 @@ export function App() {
           >
             小1・小2漢字
           </button>
+          <button
+            className={settings.mode === "digit-memory" ? "active" : ""}
+            type="button"
+            onClick={() => switchMode("digit-memory")}
+          >
+            数字記憶
+          </button>
         </div>
 
         <button
@@ -2371,26 +2775,17 @@ export function App() {
         </button>
 
         {SIDES.map((side) => (
-          <div className="control-group side-shape" key={`${side}-shape`} aria-label={`${sideLabel(side)}手の形`}>
-            <span>{sideLabel(side)}形</span>
+          <div className="control-group side-shape" key={`${side}-shape`} aria-label={`${sideLabel(side)}手の設定`}>
+            <span>{sideLabel(side)}手</span>
             <select
-              aria-label={`${sideLabel(side)}手の形状`}
-              disabled={isStrokeTraceMode(settings.mode)}
-              value={geometricModeForSide(settings, side)}
-              onChange={(event) => setSidePathMode(side, event.target.value as GeometricTraceMode)}
+              aria-label={`${sideLabel(side)}手の形`}
+              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
+              value={shapeSelectionValueForSide(settings, side)}
+              onChange={(event) => setSideShape(side, event.target.value)}
             >
-              <option value="polygon">多角形</option>
-              <option value="circle">円</option>
-            </select>
-            <select
-              aria-label={`${sideLabel(side)}手の頂点数`}
-              disabled={isStrokeTraceMode(settings.mode) || geometricModeForSide(settings, side) !== "polygon"}
-              value={polygonSidesForSide(settings, side)}
-              onChange={(event) => setSidePolygonSides(side, Number(event.target.value))}
-            >
-              {POLYGON_SIDE_OPTIONS.map((sides) => (
-                <option key={sides} value={sides}>
-                  {sides}角形
+              {SHAPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
                 </option>
               ))}
             </select>
@@ -2403,6 +2798,7 @@ export function App() {
             className={editMode === "vertices" ? "active" : ""}
             disabled={
               isStrokeTraceMode(settings.mode) ||
+              isDigitMemoryMode(settings.mode) ||
               (geometricModeForSide(settings, "left") !== "polygon" &&
                 geometricModeForSide(settings, "right") !== "polygon")
             }
@@ -2413,7 +2809,7 @@ export function App() {
           </button>
           <button
             className={editMode === "starts" ? "active" : ""}
-            disabled={isStrokeTraceMode(settings.mode)}
+            disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
             type="button"
             onClick={toggleStartEditMode}
           >
@@ -2433,36 +2829,11 @@ export function App() {
           </button>
         </div>
 
-        <label className="control-group phase-select">
-          <span>位相差</span>
-          <select
-            aria-label="円の位相差"
-            disabled={
-              isStrokeTraceMode(settings.mode) ||
-              (geometricModeForSide(settings, "left") !== "circle" &&
-                geometricModeForSide(settings, "right") !== "circle")
-            }
-            value={settings.circleOffsetDegrees}
-            onChange={(event) => {
-              const clearedOffsets = { left: null, right: null };
-              customStartOffsetsRef.current = clearedOffsets;
-              setCustomStartOffsets(clearedOffsets);
-              setSettings((value) => ({ ...value, circleOffsetDegrees: Number(event.target.value) }));
-            }}
-          >
-            {CIRCLE_OFFSET_OPTIONS.map((degrees) => (
-              <option key={degrees} value={degrees}>
-                {degrees}度
-              </option>
-            ))}
-          </select>
-        </label>
-
         <label className="control-group auto-reverse-select">
           <span>反転</span>
           <select
             aria-label="逆回転までの周回数"
-            disabled={isStrokeTraceMode(settings.mode)}
+            disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
             value={settings.autoReverseEveryLaps}
             onChange={(event) =>
               setSettings((value) => ({
@@ -2490,12 +2861,48 @@ export function App() {
           </div>
         )}
 
+        {isDigitMemoryMode(settings.mode) && (
+          <div className="control-group digit-memory-controls" aria-label="数字記憶操作">
+            <span>文字</span>
+            <strong>
+              {isDigitJudging ? "判定中" : digitMemory.phase === "showing" ? "表示中" : digitMemory.phase === "input" ? "入力" : "結果"}
+            </strong>
+            <button
+              className="digit-memory-judge"
+              disabled={digitMemory.phase === "showing" || isDigitJudging}
+              type="button"
+              onClick={() => {
+                void judgeDigitMemory();
+              }}
+            >
+              判定
+            </button>
+            <button
+              disabled={digitMemory.phase === "showing" || isDigitJudging}
+              type="button"
+              onClick={() => clearDigitMemoryInput("left")}
+            >
+              左を消去
+            </button>
+            <button
+              disabled={digitMemory.phase === "showing" || isDigitJudging}
+              type="button"
+              onClick={() => clearDigitMemoryInput("right")}
+            >
+              右を消去
+            </button>
+            <button disabled={isDigitJudging} type="button" onClick={nextDigitMemoryRound}>
+              次の文字
+            </button>
+          </div>
+        )}
+
         {SIDES.map((side) => (
           <div className="control-group hand-motion" key={side} aria-label={`${sideLabel(side)}手の動き`}>
             <span>{sideLabel(side)}手</span>
             <button
               className={settings.directions[side] === -1 ? "active" : ""}
-              disabled={isStrokeTraceMode(settings.mode)}
+              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
               type="button"
               onClick={() =>
                 setSettings((value) => ({
@@ -2511,7 +2918,7 @@ export function App() {
             </button>
             <select
               aria-label={`${sideLabel(side)}手の速度`}
-              disabled={isStrokeTraceMode(settings.mode)}
+              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
               value={settings.speedMultipliers[side]}
               onChange={(event) =>
                 setSettings((value) => ({

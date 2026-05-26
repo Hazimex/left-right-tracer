@@ -1,4 +1,4 @@
-export type TraceMode = "polygon" | "circle" | "kana" | "kanji-grade1-2";
+export type TraceMode = "polygon" | "circle" | "kana" | "kanji-grade1-2" | "digit-memory";
 export type GeometricTraceMode = "polygon" | "circle";
 export type HandSide = "left" | "right";
 export type Direction = 1 | -1;
@@ -26,6 +26,13 @@ export type TargetPoint = Point & {
   phaseProgress: number;
 };
 
+export type DirectionPreview = {
+  currentDirection: Direction;
+  currentLapIndex: number;
+  isLastLapBeforeAutoReverse: boolean;
+  nextDirection: Direction;
+};
+
 const TAU = Math.PI * 2;
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -46,18 +53,51 @@ export function normalizeElapsed(elapsedTime: number, lapDurationMs: number) {
 
 function progressForSide(side: HandSide, elapsedTime: number, settings: TraceSettings) {
   const speed = clamp(settings.speedMultipliers[side] ?? 1, 0.1, 2);
-  const isStrokeMode = settings.mode === "kana" || settings.mode === "kanji-grade1-2";
   const { lapIndex, progress } = normalizeElapsed(elapsedTime * speed, settings.lapDurationMs);
-  const autoReverseEveryLaps = Math.max(1, Math.round(settings.autoReverseEveryLaps ?? 5));
-  const reverseBlock = Math.floor(lapIndex / autoReverseEveryLaps) % 2 === 1;
-  const autoDirection = isStrokeMode || !reverseBlock ? 1 : -1;
-  const direction = isStrokeMode ? 1 : (settings.directions[side] ?? 1) * autoDirection;
+  const direction = directionForSideAtLap(side, lapIndex, settings);
   const directedProgress = direction === 1 ? progress : (1 - progress) % 1;
 
   return {
     lapIndex,
     progress: directedProgress,
     rawProgress: progress,
+  };
+}
+
+function directionForSideAtLap(side: HandSide, lapIndex: number, settings: TraceSettings): Direction {
+  const isStrokeMode = settings.mode === "kana" || settings.mode === "kanji-grade1-2";
+  if (isStrokeMode) {
+    return 1;
+  }
+
+  const autoReverseEveryLaps = Math.max(1, Math.round(settings.autoReverseEveryLaps ?? 5));
+  const reverseBlock = Math.floor(Math.max(0, lapIndex) / autoReverseEveryLaps) % 2 === 1;
+  const autoDirection = reverseBlock ? -1 : 1;
+
+  return ((settings.directions[side] ?? 1) * autoDirection) as Direction;
+}
+
+export function directionPreviewForSide(
+  side: HandSide,
+  elapsedTime: number,
+  settings: TraceSettings,
+): DirectionPreview {
+  const speed = clamp(settings.speedMultipliers[side] ?? 1, 0.1, 2);
+  const { lapIndex } = normalizeElapsed(elapsedTime * speed, settings.lapDurationMs);
+  const autoReverseEveryLaps = Math.max(1, Math.round(settings.autoReverseEveryLaps ?? 5));
+  const currentDirection = directionForSideAtLap(side, lapIndex, settings);
+  const nextDirection = directionForSideAtLap(side, lapIndex + 1, settings);
+  const isLastLapBeforeAutoReverse =
+    settings.mode !== "kana" &&
+    settings.mode !== "kanji-grade1-2" &&
+    (lapIndex + 1) % autoReverseEveryLaps === 0 &&
+    currentDirection !== nextDirection;
+
+  return {
+    currentDirection,
+    currentLapIndex: lapIndex,
+    isLastLapBeforeAutoReverse,
+    nextDirection,
   };
 }
 
