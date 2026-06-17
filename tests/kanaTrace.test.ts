@@ -12,7 +12,14 @@ import {
   strokeStepRanges,
   type StrokeTrace,
 } from "../src/kanaTrace";
-import { pickDifferentKanaCharacters, pickNextKanaCharacter } from "../src/kanaCharacters";
+import {
+  EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS,
+  characterPracticeStrokeData,
+  kanaPracticeStrokeData,
+  pickDifferentKanaCharacters,
+  pickNextKanaCharacter,
+  shouldRequireFreshTouchForPracticeCharacter,
+} from "../src/kanaCharacters";
 
 describe("kana tracing", () => {
   it("filters duplicate medians that start outside the visible coordinate area", () => {
@@ -59,6 +66,11 @@ describe("kana tracing", () => {
     expect(KANJI_GRADE_1_AND_2_STROKE_DATA["森"].strokes.length).toBeGreaterThan(0);
     expect(KANJI_GRADE_1_AND_2_STROKE_DATA["読"].strokes.length).toBeGreaterThan(0);
     expect(KANJI_GRADE_1_AND_2_STROKE_DATA["一"].source).toBe("KanjiVG CC BY-SA 3.0");
+  });
+
+  it("keeps KanjiVG strokes that slightly overshoot the source box", () => {
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA["室"].strokes).toHaveLength(9);
+    expect(filterCanonicalMedianStrokes("室", KANJI_GRADE_1_AND_2_STROKE_DATA["室"].strokes)).toHaveLength(9);
   });
 
   it("lays out generated kanji stroke data through the shared trace builder", () => {
@@ -160,6 +172,68 @@ describe("kana tracing", () => {
     expect(pair.left).not.toBe(pair.right);
     expect(knownCharacters).toContain(pair.left);
     expect(knownCharacters).toContain(pair.right);
+  });
+
+  it("excludes voiced and semi-voiced kana from hiragana practice candidates", () => {
+    const practiceData = kanaPracticeStrokeData(KANA_STROKE_DATA);
+    const practiceCharacters = Object.keys(practiceData);
+
+    expect(practiceCharacters).toContain("あ");
+    expect(practiceCharacters).toContain("は");
+    expect(practiceCharacters).toContain("ほ");
+    for (const character of EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS) {
+      expect(practiceCharacters).not.toContain(character);
+    }
+  });
+
+  it("does not pick voiced or semi-voiced kana from the filtered practice data", () => {
+    const practiceData = kanaPracticeStrokeData(KANA_STROKE_DATA);
+    const excluded = EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS;
+
+    for (let step = 0; step <= 20; step += 1) {
+      const pair = pickDifferentKanaCharacters(practiceData, () => step / 21);
+      expect(excluded.has(pair.left)).toBe(false);
+      expect(excluded.has(pair.right)).toBe(false);
+    }
+  });
+
+  it("combines plain hiragana and grade 1-2 kanji into the character practice candidates", () => {
+    const kanaPracticeData = kanaPracticeStrokeData(KANA_STROKE_DATA);
+    const practiceData = characterPracticeStrokeData(KANA_STROKE_DATA, KANJI_GRADE_1_AND_2_STROKE_DATA);
+    const practiceCharacters = Object.keys(practiceData);
+
+    expect(practiceCharacters).toContain("あ");
+    expect(practiceCharacters).toContain("は");
+    expect(practiceCharacters).toContain("一");
+    expect(practiceCharacters).toContain("読");
+    expect(practiceCharacters).toHaveLength(
+      Object.keys(kanaPracticeData).length + Object.keys(KANJI_GRADE_1_AND_2_STROKE_DATA).length,
+    );
+    for (const character of EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS) {
+      expect(practiceCharacters).not.toContain(character);
+    }
+  });
+
+  it("picks random left and right characters from the combined character practice data", () => {
+    const practiceData = characterPracticeStrokeData(KANA_STROKE_DATA, KANJI_GRADE_1_AND_2_STROKE_DATA);
+    const characters = Object.keys(practiceData);
+    const kanaPracticeCount = Object.keys(kanaPracticeStrokeData(KANA_STROKE_DATA)).length;
+    const values = [0, (kanaPracticeCount + 1) / characters.length];
+    let index = 0;
+    const pair = pickDifferentKanaCharacters(practiceData, () => values[index++ % values.length]!);
+
+    expect(pair.left).not.toBe(pair.right);
+    expect(kanaPracticeStrokeData(KANA_STROKE_DATA)).toHaveProperty(pair.left);
+    expect(KANJI_GRADE_1_AND_2_STROKE_DATA).toHaveProperty(pair.right);
+  });
+
+  it("requires a fresh touch for kanji inside the unified character mode but keeps hiragana lenient", () => {
+    expect(shouldRequireFreshTouchForPracticeCharacter("characters", "大", KANJI_GRADE_1_AND_2_STROKE_DATA)).toBe(true);
+    expect(shouldRequireFreshTouchForPracticeCharacter("characters", "あ", KANJI_GRADE_1_AND_2_STROKE_DATA)).toBe(false);
+    expect(shouldRequireFreshTouchForPracticeCharacter("kanji-grade1-2", "あ", KANJI_GRADE_1_AND_2_STROKE_DATA)).toBe(
+      true,
+    );
+    expect(shouldRequireFreshTouchForPracticeCharacter("kana", "大", KANJI_GRADE_1_AND_2_STROKE_DATA)).toBe(false);
   });
 
   it("avoids returning the same character pair when refreshing", () => {

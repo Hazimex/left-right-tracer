@@ -102,6 +102,25 @@ describe("tracing math", () => {
     expect(nextForwardBlock.phaseProgress).toBeCloseTo(0.25);
   });
 
+  it("does not automatically reverse when auto reverse is disabled", () => {
+    const center = { x: 0, y: 0 };
+    const radius = 10;
+    const noReverseSettings: TraceSettings = {
+      ...settings,
+      autoReverseEveryLaps: 0,
+    };
+
+    const firstBlock = getTargetPoint("right", 250, noReverseSettings, center, radius);
+    const laterBlock = getTargetPoint("right", 5_250, noReverseSettings, center, radius);
+    const preview = directionPreviewForSide("right", 4_250, noReverseSettings);
+
+    expect(firstBlock.phaseProgress).toBeCloseTo(0.25);
+    expect(laterBlock.phaseProgress).toBeCloseTo(0.25);
+    expect(preview.isLastLapBeforeAutoReverse).toBe(false);
+    expect(preview.currentDirection).toBe(1);
+    expect(preview.nextDirection).toBe(1);
+  });
+
   it("reports when the next lap will switch into auto reverse", () => {
     const previewBeforeReverse = directionPreviewForSide("right", 4_250, settings);
     const previewAfterReverse = directionPreviewForSide("right", 5_250, settings);

@@ -1,7 +1,13 @@
 {
-  "name": "left-right-phase-tracer",
+  "name": "left-right-tracer",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "homepage": "https://hazimex.github.io/left-right-tracer/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hazimex/left-right-tracer.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
@@ -12,7 +18,6 @@
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
-    "onnxruntime-web": "^1.26.0",
     "react": "^19.2.1",
     "react-dom": "^19.2.1"
   },

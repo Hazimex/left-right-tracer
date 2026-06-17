@@ -1,13 +1,60 @@
 import type { StrokeGlyph } from "./kanaTrace";
+import type { TraceMode } from "./tracing";
 
 export type StrokeCharactersBySide = Record<"left" | "right", string>;
 export type KanaCharactersBySide = StrokeCharactersBySide;
+
+export const EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS = new Set([
+  "が",
+  "ぎ",
+  "ぐ",
+  "ご",
+  "じ",
+  "ず",
+  "ぜ",
+  "ぞ",
+  "だ",
+  "ど",
+  "ば",
+  "び",
+  "ぴ",
+  "ぶ",
+  "ぼ",
+  "ぽ",
+]);
 
 export function strokeCharactersFromData(glyphs: Record<string, StrokeGlyph>): string[] {
   return Object.keys(glyphs);
 }
 
 export const kanaCharactersFromStrokeData = strokeCharactersFromData;
+
+export function kanaPracticeStrokeData(glyphs: Record<string, StrokeGlyph>): Record<string, StrokeGlyph> {
+  return Object.fromEntries(
+    Object.entries(glyphs).filter(([character]) => !EXCLUDED_HIRAGANA_PRACTICE_CHARACTERS.has(character)),
+  );
+}
+
+export function characterPracticeStrokeData(
+  kanaGlyphs: Record<string, StrokeGlyph>,
+  kanjiGlyphs: Record<string, StrokeGlyph>,
+): Record<string, StrokeGlyph> {
+  return {
+    ...kanaPracticeStrokeData(kanaGlyphs),
+    ...kanjiGlyphs,
+  };
+}
+
+export function shouldRequireFreshTouchForPracticeCharacter(
+  mode: TraceMode,
+  character: string,
+  kanjiGlyphs: Record<string, StrokeGlyph>,
+) {
+  return (
+    mode === "kanji-grade1-2" ||
+    (mode === "characters" && Object.prototype.hasOwnProperty.call(kanjiGlyphs, character))
+  );
+}
 
 export function pickDifferentKanaCharacters(
   glyphs: Record<string, StrokeGlyph>,

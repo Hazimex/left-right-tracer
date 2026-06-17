@@ -62,6 +62,7 @@ export type ClosestProgressOptions = {
 export const KANA_TRACE_SOURCE_SIZE = 1024;
 export const KANA_GRAPHICS_BASELINE = 900;
 export const KANA_LAP_DURATION_MS = 18_000;
+const VISIBLE_STROKE_START_MARGIN = 32;
 const KANA_STROKE_VARIANT_EXCLUSIONS: Record<string, Set<number>> = {
   "す": new Set([2]),
   "ず": new Set([2]),
@@ -74,10 +75,10 @@ export function filterVisibleMedianStrokes(strokes: Point[][]): Point[][] {
 
     return (
       first &&
-      first.x >= 0 &&
-      first.x <= KANA_TRACE_SOURCE_SIZE &&
-      first.y >= 0 &&
-      first.y <= KANA_TRACE_SOURCE_SIZE
+      first.x >= -VISIBLE_STROKE_START_MARGIN &&
+      first.x <= KANA_TRACE_SOURCE_SIZE + VISIBLE_STROKE_START_MARGIN &&
+      first.y >= -VISIBLE_STROKE_START_MARGIN &&
+      first.y <= KANA_TRACE_SOURCE_SIZE + VISIBLE_STROKE_START_MARGIN
     );
   });
 }

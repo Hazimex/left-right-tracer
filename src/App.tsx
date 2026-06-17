@@ -1,7 +1,9 @@
 import { Maximize2, Minimize2, Pause, Play, RotateCcw, Shuffle } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KANJI_GRADE_1_AND_2_STROKE_DATA } from "./kanjiGrade1And2StrokeData";
 import { KANA_STROKE_DATA } from "./kanaStrokeData";
+import { JugglingSwapApp } from "./JugglingSwapApp";
+import { PolygonSwapApp } from "./PolygonSwapApp";
 import {
   buildStrokeTrace,
   closestProgressOnStrokeTrace,
@@ -16,12 +18,13 @@ import {
   type StrokeTraceTarget,
 } from "./kanaTrace";
 import {
+  characterPracticeStrokeData,
+  kanaPracticeStrokeData,
   pickDifferentKanaCharacters,
   pickNextKanaCharacter,
+  shouldRequireFreshTouchForPracticeCharacter,
   type StrokeCharactersBySide,
 } from "./kanaCharacters";
-import type { DigitRecognitionResult } from "./digitRecognition";
-import { recognizeMemoryDigitSequence } from "./onnxDigitRecognition";
 import {
   clamp,
   distance,
@@ -58,6 +61,8 @@ type CustomStartOffsets = Record<HandSide, number | null>;
 type StartOffsets = Record<HandSide, number>;
 type StrokeProgress = Record<HandSide, number>;
 type KanaProgress = StrokeProgress;
+type KanaCompletionTimeouts = Record<HandSide, number | null>;
+type KanaCompletionPending = Record<HandSide, boolean>;
 type KanaCharactersBySide = StrokeCharactersBySide;
 type EditMode = "none" | "vertices" | "starts";
 type MonitorDrag = {
@@ -90,22 +95,7 @@ type StartHit = {
   point: Point;
   distance: number;
 };
-type DigitMemoryPhase = "showing" | "input" | "result";
-type DigitMemoryResult = DigitRecognitionResult & {
-  isCorrect: boolean;
-};
-type DigitMemoryState = {
-  phase: DigitMemoryPhase;
-  prompts: Record<HandSide, string>;
-  revealStartedAt: number;
-  strokes: Record<HandSide, Point[][]>;
-  results: Record<HandSide, DigitMemoryResult | null>;
-};
-type DigitStrokeDrag = {
-  pointerId: number;
-  side: HandSide;
-  strokeIndex: number;
-};
+type AppMode = "trace" | "polygon-swap" | "juggling-swap";
 
 const INITIAL_SETTINGS: TraceSettings = {
   mode: "polygon",
@@ -126,8 +116,8 @@ const INITIAL_SETTINGS: TraceSettings = {
     right: 1,
   },
   speedMultipliers: {
-    left: 0.5,
-    right: 0.5,
+    left: 0.75,
+    right: 0.75,
   },
 };
 
@@ -138,13 +128,15 @@ const SHAPE_OPTIONS = [...POLYGON_SIDE_OPTIONS.map((sides) => ({ label: `${sides
   value: "circle",
 }] as const;
 const SPEED_OPTIONS = [0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.625, 0.75, 1, 1.25, 1.5, 1.75, 2];
-const AUTO_REVERSE_LAP_OPTIONS = Array.from({ length: 10 }, (_, index) => index + 1);
+const AUTO_REVERSE_LAP_OPTIONS = [0, ...Array.from({ length: 10 }, (_, index) => index + 1)];
+const DISPLAY_SPEED_BASELINE = 0.75;
 const VERTEX_HANDLE_RADIUS = 17;
 const START_HANDLE_RADIUS = 22;
 const START_DRAG_ACTIVATION_DISTANCE = 10;
 const INITIAL_STROKE_PROGRESS: StrokeProgress = { left: 0, right: 0 };
 const INITIAL_KANA_PROGRESS = INITIAL_STROKE_PROGRESS;
 const KANA_COMPLETION_PROGRESS = 0.995;
+const KANA_COMPLETION_HOLD_MS = 2_000;
 const KANA_INPUT_LENIENCY = 1.35;
 const STROKE_POINTER_MOVE_EPSILON = 1;
 const TOUCH_MAGNIFIER_WIDTH = 132;
@@ -153,9 +145,11 @@ const TOUCH_MAGNIFIER_SOURCE_WIDTH = 66;
 const TOUCH_MAGNIFIER_SOURCE_HEIGHT = 44;
 const TOUCH_MAGNIFIER_SOURCE_PADDING = 14;
 const TOUCH_MAGNIFIER_DISTANCE = 118;
-const DIGIT_MEMORY_REVEAL_MS = 2_000;
-const DIGIT_MEMORY_PROMPT_OPTIONS: readonly string[] = "0123456789".split("");
-const DIGIT_MEMORY_PROMPT_FONT = `"Comic Sans MS", "Marker Felt", "Hiragino Maru Gothic ProN", "Yuji Boku", cursive`;
+const KANA_PRACTICE_STROKE_DATA = kanaPracticeStrokeData(KANA_STROKE_DATA);
+const CHARACTER_PRACTICE_STROKE_DATA = characterPracticeStrokeData(
+  KANA_STROKE_DATA,
+  KANJI_GRADE_1_AND_2_STROKE_DATA,
+);
 
 type TraceTargets = Record<HandSide, TargetPoint | StrokeTraceTarget>;
 type KanaTraceCache = {
@@ -293,29 +287,46 @@ function defaultStartOffset(side: HandSide, settings: TraceSettings) {
 }
 
 function isStrokeTraceMode(mode: TraceMode) {
-  return mode === "kana" || mode === "kanji-grade1-2";
+  return mode === "kana" || mode === "kanji-grade1-2" || mode === "characters";
+}
+
+function isGeometricTraceMode(mode: TraceMode) {
+  return mode === "polygon" || mode === "circle";
 }
 
 function strokeDataForMode(mode: TraceMode): Record<string, StrokeGlyph> {
-  return mode === "kanji-grade1-2" ? KANJI_GRADE_1_AND_2_STROKE_DATA : KANA_STROKE_DATA;
-}
-
-function labelForStrokeMode(mode: TraceMode) {
-  if (mode === "digit-memory") {
-    return "数字記憶";
+  if (mode === "kanji-grade1-2") {
+    return KANJI_GRADE_1_AND_2_STROKE_DATA;
   }
 
-  return mode === "kanji-grade1-2" ? "小1・小2漢字" : "ひらがな";
+  if (mode === "kana") {
+    return KANA_PRACTICE_STROKE_DATA;
+  }
+
+  return mode === "characters" ? CHARACTER_PRACTICE_STROKE_DATA : KANA_PRACTICE_STROKE_DATA;
 }
 
-function isDigitMemoryMode(mode: TraceMode) {
-  return mode === "digit-memory";
+function isIosSafariBrowser() {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+
+  const userAgent = navigator.userAgent;
+  const isIosLike =
+    /iPad|iPhone|iPod/.test(userAgent) || (userAgent.includes("Macintosh") && navigator.maxTouchPoints > 1);
+  const isSafari = /Safari/.test(userAgent) && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(userAgent);
+
+  return isIosLike && isSafari;
 }
 
-function labelForGeometricSide(settings: TraceSettings, side: HandSide) {
-  const mode = geometricModeForSide(settings, side);
+function isStandaloneDisplayMode() {
+  if (typeof window === "undefined" || typeof navigator === "undefined") {
+    return false;
+  }
 
-  return mode === "polygon" ? `${polygonSidesForSide(settings, side)}角形` : "円";
+  const standaloneNavigator = navigator as Navigator & { standalone?: boolean };
+
+  return standaloneNavigator.standalone === true || window.matchMedia?.("(display-mode: standalone)").matches === true;
 }
 
 function shapeSelectionValueForSide(settings: TraceSettings, side: HandSide) {
@@ -325,7 +336,7 @@ function shapeSelectionValueForSide(settings: TraceSettings, side: HandSide) {
 }
 
 function displaySpeedMultiplier(value: number) {
-  return value / 0.5;
+  return value / DISPLAY_SPEED_BASELINE;
 }
 
 function formatDisplaySpeed(value: number) {
@@ -339,32 +350,6 @@ function startOffsetsForSettings(
   return {
     left: wrapProgress(customStartOffsets.left ?? defaultStartOffset("left", settings)),
     right: wrapProgress(customStartOffsets.right ?? defaultStartOffset("right", settings)),
-  };
-}
-
-function randomDigitPrompt(random = Math.random) {
-  const length = random() < 0.55 ? 1 : 2;
-  const digits = Array.from({ length }, () => DIGIT_MEMORY_PROMPT_OPTIONS[Math.floor(random() * DIGIT_MEMORY_PROMPT_OPTIONS.length)] ?? "0");
-
-  return digits.join("");
-}
-
-function createDigitMemoryState(now = performance.now(), random = Math.random): DigitMemoryState {
-  return {
-    phase: "showing",
-    prompts: {
-      left: randomDigitPrompt(random),
-      right: randomDigitPrompt(random),
-    },
-    revealStartedAt: now,
-    strokes: {
-      left: [],
-      right: [],
-    },
-    results: {
-      left: null,
-      right: null,
-    },
   };
 }
 
@@ -547,7 +532,12 @@ function requiresFreshTouchForNextStroke(
   nextStep: StrokeStepRange,
   mode: TraceMode,
 ) {
-  return requiresFreshTouchForStrokeTransition(trace, currentStep, nextStep, mode === "kanji-grade1-2");
+  return requiresFreshTouchForStrokeTransition(
+    trace,
+    currentStep,
+    nextStep,
+    shouldRequireFreshTouchForPracticeCharacter(mode, currentStep.character, KANJI_GRADE_1_AND_2_STROKE_DATA),
+  );
 }
 
 function clampPointToSide(point: Point, side: HandSide, width: number, height: number): Point {
@@ -959,6 +949,7 @@ function drawKanaTrace(
   target: TargetPoint | StrokeTraceTarget,
   mode: TraceMode,
   width: number,
+  isCompletionHold: boolean,
 ) {
   const hue = side === "left" ? 184 : 8;
   const titleY = Math.max(26, trace.bounds.y - 32);
@@ -981,7 +972,9 @@ function drawKanaTrace(
   let activeRangeIndex = -1;
   let completedRangeIndex = -1;
 
-  if ("characterIndex" in target) {
+  if (isCompletionHold) {
+    completedRangeIndex = trace.segments.length - 1;
+  } else if ("characterIndex" in target) {
     const currentRange = strokeStepRangeForTarget(trace, target);
     if (currentRange) {
       const currentRangeIndex = ranges.findIndex(
@@ -994,7 +987,10 @@ function drawKanaTrace(
         requiresFreshTouchForNextStroke(trace, currentRange, nextRange, mode) &&
         target.progress >= currentRange.strokeEndProgress - strokeEndBuffer;
 
-      if (awaitingFreshNextStroke && currentRangeIndex >= 0) {
+      if (target.progress >= KANA_COMPLETION_PROGRESS && currentRangeIndex === ranges.length - 1) {
+        activeRangeIndex = -1;
+        completedRangeIndex = ranges.length - 1;
+      } else if (awaitingFreshNextStroke && currentRangeIndex >= 0) {
         activeRangeIndex = Math.min(currentRangeIndex + 1, ranges.length - 1);
         completedRangeIndex = currentRangeIndex;
       } else {
@@ -1246,104 +1242,6 @@ function drawReverseTriggerPoint(
   context.restore();
 }
 
-function digitMemoryBoundsForSide(side: HandSide, width: number, height: number): Rect {
-  const sideWidth = width / 2;
-  const x = side === "left" ? 18 : sideWidth + 18;
-  const top = Math.max(48, height * 0.1);
-
-  return {
-    x,
-    y: top,
-    width: sideWidth - 36,
-    height: Math.max(160, height - top - 28),
-  };
-}
-
-function drawDigitMemory(
-  context: CanvasRenderingContext2D,
-  digitMemory: DigitMemoryState,
-  pointers: PointerState[],
-  width: number,
-  height: number,
-) {
-  for (const side of SIDES) {
-    const rect = digitMemoryBoundsForSide(side, width, height);
-    const hue = side === "left" ? 184 : 8;
-    const result = digitMemory.results[side];
-    const pointer = pointers.find((item) => item.side === side);
-
-    context.save();
-    context.fillStyle = "rgba(255, 255, 255, 0.36)";
-    context.strokeStyle = `hsla(${hue}, 28%, 42%, 0.22)`;
-    context.lineWidth = 2;
-    context.beginPath();
-    roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 8);
-    context.fill();
-    context.stroke();
-
-    context.fillStyle = "rgba(45, 43, 39, 0.72)";
-    context.font = `700 ${Math.max(18, width * 0.018)}px system-ui`;
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(side === "left" ? "左手" : "右手", rect.x + rect.width / 2, rect.y + 28);
-
-    if (digitMemory.phase === "showing") {
-      context.fillStyle = `hsla(${hue}, 44%, 28%, 0.9)`;
-      const promptScale = digitMemory.prompts[side].length > 1 ? 0.24 : 0.34;
-      context.font = `800 ${Math.max(78, Math.min(rect.width * promptScale, rect.height * 0.46))}px ${DIGIT_MEMORY_PROMPT_FONT}`;
-      context.fillText(digitMemory.prompts[side], rect.x + rect.width / 2, rect.y + rect.height / 2);
-    } else {
-      context.strokeStyle = `hsla(${hue}, 64%, 34%, 0.82)`;
-      context.lineWidth = Math.max(5, width * 0.006);
-      context.lineCap = "round";
-      context.lineJoin = "round";
-      digitMemory.strokes[side].forEach((stroke) => {
-        if (stroke.length === 0) {
-          return;
-        }
-
-        context.beginPath();
-        stroke.forEach((point, index) => {
-          if (index === 0) {
-            context.moveTo(point.x, point.y);
-          } else {
-            context.lineTo(point.x, point.y);
-          }
-        });
-        context.stroke();
-      });
-
-      context.fillStyle = "rgba(45, 43, 39, 0.42)";
-      context.font = `700 ${Math.max(20, width * 0.02)}px system-ui`;
-      if (digitMemory.strokes[side].length === 0) {
-        context.fillText("ここに書く", rect.x + rect.width / 2, rect.y + rect.height / 2);
-      }
-    }
-
-    if (digitMemory.phase === "result" && result) {
-      const label = result.isCorrect ? "正解" : "もう一度";
-      context.fillStyle = result.isCorrect ? "rgba(37, 124, 78, 0.92)" : "rgba(176, 74, 54, 0.92)";
-      context.font = `800 ${Math.max(22, width * 0.022)}px system-ui`;
-      context.fillText(`${label}  ${result.recognized}`, rect.x + rect.width / 2, rect.y + rect.height - 46);
-      context.fillStyle = "rgba(45, 43, 39, 0.54)";
-      context.font = `700 ${Math.max(14, width * 0.014)}px system-ui`;
-      context.fillText(`正解 ${digitMemory.prompts[side]}`, rect.x + rect.width / 2, rect.y + rect.height - 20);
-    }
-
-    if (pointer) {
-      context.fillStyle = `hsla(${hue}, 72%, 34%, 0.14)`;
-      context.strokeStyle = `hsla(${hue}, 72%, 30%, 0.34)`;
-      context.lineWidth = 2;
-      context.beginPath();
-      context.arc(pointer.point.x, pointer.point.y, 18, 0, Math.PI * 2);
-      context.fill();
-      context.stroke();
-    }
-
-    context.restore();
-  }
-}
-
 function drawApp(
   canvas: HTMLCanvasElement,
   settings: TraceSettings,
@@ -1357,7 +1255,7 @@ function drawApp(
   isMagnifierEnabled: boolean,
   strokeCharacters: StrokeCharactersBySide,
   strokeProgress: StrokeProgress,
-  digitMemory: DigitMemoryState,
+  strokeCompletionPending: KanaCompletionPending,
 ): Metrics {
   const context = canvas.getContext("2d");
   const width = canvas.clientWidth;
@@ -1400,20 +1298,6 @@ function drawApp(
   context.stroke();
   context.restore();
 
-  if (isDigitMemoryMode(settings.mode)) {
-    drawDigitMemory(context, digitMemory, pointers, width, height);
-
-    if (isMagnifierEnabled) {
-      const magnifierSource = document.createElement("canvas");
-      magnifierSource.width = canvas.width;
-      magnifierSource.height = canvas.height;
-      magnifierSource.getContext("2d")?.drawImage(canvas, 0, 0);
-      pointers.forEach((pointer) => drawTouchMagnifier(context, magnifierSource, pointer, width, height));
-    }
-
-    return metrics;
-  }
-
   if (isStrokeTraceMode(settings.mode)) {
     const strokeTraces = strokeTracesForCanvas(
       strokeDataForMode(settings.mode),
@@ -1433,7 +1317,7 @@ function drawApp(
       const hue = side === "left" ? 184 : 8;
 
       metrics[side] = { distance: currentDistance, score };
-      drawKanaTrace(context, trace, side, target, settings.mode, width);
+      drawKanaTrace(context, trace, side, target, settings.mode, width, strokeCompletionPending[side]);
 
       if (pointer) {
         context.save();
@@ -1565,7 +1449,7 @@ function drawApp(
   return metrics;
 }
 
-export function App() {
+function TracePracticeApp() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationRef = useRef<number | null>(null);
   const pointerMapRef = useRef<Map<number, PointerState>>(new Map());
@@ -1575,7 +1459,6 @@ export function App() {
   const monitorDragRef = useRef<MonitorDrag | null>(null);
   const vertexDragRef = useRef<VertexDrag | null>(null);
   const startDragRef = useRef<StartDrag | null>(null);
-  const digitStrokeDragRef = useRef<Map<number, DigitStrokeDrag>>(new Map());
   const pendingStartIntentsRef = useRef<Map<number, PendingStartIntent>>(new Map());
   const startAtRef = useRef<number | null>(null);
   const pausedAtRef = useRef(0);
@@ -1584,9 +1467,10 @@ export function App() {
   const isMagnifierEnabledRef = useRef(false);
   const editModeRef = useRef<EditMode>("none");
   const settingsRef = useRef(INITIAL_SETTINGS);
-  const kanaCharactersRef = useRef<KanaCharactersBySide>(pickDifferentKanaCharacters(KANA_STROKE_DATA));
+  const kanaCharactersRef = useRef<KanaCharactersBySide>(pickDifferentKanaCharacters(CHARACTER_PRACTICE_STROKE_DATA));
   const kanaProgressRef = useRef<KanaProgress>(INITIAL_KANA_PROGRESS);
-  const digitMemoryRef = useRef<DigitMemoryState>(createDigitMemoryState());
+  const kanaCompletionTimeoutsRef = useRef<KanaCompletionTimeouts>({ left: null, right: null });
+  const kanaCompletionPendingRef = useRef<KanaCompletionPending>({ left: false, right: false });
   const lastStatusUpdateRef = useRef(0);
   const [settings, setSettings] = useState<TraceSettings>(INITIAL_SETTINGS);
   const [isRunning, setIsRunning] = useState(false);
@@ -1595,8 +1479,7 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [kanaCharacters, setKanaCharacters] = useState<KanaCharactersBySide>(kanaCharactersRef.current);
   const [kanaProgress, setKanaProgress] = useState<KanaProgress>(INITIAL_KANA_PROGRESS);
-  const [digitMemory, setDigitMemory] = useState<DigitMemoryState>(digitMemoryRef.current);
-  const [isDigitJudging, setIsDigitJudging] = useState(false);
+  const [shouldShowHomeScreenHint, setShouldShowHomeScreenHint] = useState(false);
   const [customStartOffsets, setCustomStartOffsets] = useState<CustomStartOffsets>({
     left: null,
     right: null,
@@ -1606,53 +1489,9 @@ export function App() {
     left: { distance: null, score: 0 },
     right: { distance: null, score: 0 },
   });
-  const currentLap = Math.floor(elapsedMs / effectiveLapDuration(settings)) + 1;
-  const kanaCompletion = Math.round(((kanaProgress.left + kanaProgress.right) / 2) * 100);
-  const totalScore = Math.round(((metrics.left.score + metrics.right.score) / 2) * 100);
+  const isFigureMode = isGeometricTraceMode(settings.mode);
   const leftDistanceFeedback = distanceFeedback(metrics.left.distance);
   const rightDistanceFeedback = distanceFeedback(metrics.right.distance);
-
-  const modeLabel = useMemo(() => {
-    if (isDigitMemoryMode(settings.mode)) {
-      return "数字記憶";
-    }
-
-    if (isStrokeTraceMode(settings.mode)) {
-      return labelForStrokeMode(settings.mode);
-    }
-
-    const leftLabel = labelForGeometricSide(settings, "left");
-    const rightLabel = labelForGeometricSide(settings, "right");
-    if (leftLabel !== rightLabel) {
-      return `左${leftLabel} / 右${rightLabel}`;
-    }
-
-    if (geometricModeForSide(settings, "left") === "circle" && geometricModeForSide(settings, "right") === "circle") {
-      const startOffsets = startOffsetsForSettings(settings, customStartOffsets);
-      const relativeDegrees = Math.round(wrapProgress(startOffsets.left - startOffsets.right) * 360);
-
-      return `円 ${relativeDegrees}度`;
-    }
-
-    return leftLabel;
-  }, [customStartOffsets, settings]);
-  const motionLabel = useMemo(() => {
-    if (isDigitMemoryMode(settings.mode)) {
-      const left = digitMemory.results.left?.recognized ?? "--";
-      const right = digitMemory.results.right?.recognized ?? "--";
-
-      return digitMemory.phase === "result" ? `左${left} / 右${right}` : digitMemory.phase === "showing" ? "記憶" : "入力";
-    }
-
-    if (isStrokeTraceMode(settings.mode)) {
-      return `左${Math.round(kanaProgress.left * 100)}% / 右${Math.round(kanaProgress.right * 100)}%`;
-    }
-
-    const leftDirection = settings.directions.left === 1 ? "順" : "逆";
-    const rightDirection = settings.directions.right === 1 ? "順" : "逆";
-
-    return `左${leftDirection} ${formatDisplaySpeed(settings.speedMultipliers.left)} / 右${rightDirection} ${formatDisplaySpeed(settings.speedMultipliers.right)}`;
-  }, [digitMemory.phase, digitMemory.results.left, digitMemory.results.right, kanaProgress.left, kanaProgress.right, settings]);
   const shouldLockFullscreenGestures = isFullscreen && isStrokeTraceMode(settings.mode);
 
   useEffect(() => {
@@ -1678,10 +1517,6 @@ export function App() {
   useEffect(() => {
     kanaProgressRef.current = kanaProgress;
   }, [kanaProgress]);
-
-  useEffect(() => {
-    digitMemoryRef.current = digitMemory;
-  }, [digitMemory]);
 
   useEffect(() => {
     const fullscreenDocument = document as Document & {
@@ -1754,6 +1589,35 @@ export function App() {
 
   useEffect(() => {
     const canvas = canvasRef.current;
+    if (!canvas || !isStrokeTraceMode(settings.mode)) {
+      return;
+    }
+
+    const preventCanvasTouchNavigation = (event: Event) => {
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+    };
+    const listenerOptions: AddEventListenerOptions = { capture: true, passive: false };
+    const eventNames = ["touchstart", "touchmove", "touchcancel", "gesturestart", "gesturechange", "gestureend"] as const;
+
+    eventNames.forEach((eventName) => {
+      canvas.addEventListener(eventName, preventCanvasTouchNavigation, listenerOptions);
+    });
+
+    return () => {
+      eventNames.forEach((eventName) => {
+        canvas.removeEventListener(eventName, preventCanvasTouchNavigation, { capture: true });
+      });
+    };
+  }, [settings.mode]);
+
+  useEffect(() => {
+    setShouldShowHomeScreenHint(isStrokeTraceMode(settings.mode) && isIosSafariBrowser() && !isStandaloneDisplayMode());
+  }, [settings.mode]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
     if (!canvas) {
       return;
     }
@@ -1790,16 +1654,6 @@ export function App() {
         elapsedRef.current = now - startAtRef.current;
       }
 
-      if (
-        settingsRef.current.mode === "digit-memory" &&
-        digitMemoryRef.current.phase === "showing" &&
-        now - digitMemoryRef.current.revealStartedAt >= DIGIT_MEMORY_REVEAL_MS
-      ) {
-        const nextDigitMemory = { ...digitMemoryRef.current, phase: "input" as const };
-        digitMemoryRef.current = nextDigitMemory;
-        setDigitMemory(nextDigitMemory);
-      }
-
       const canvas = canvasRef.current;
       if (canvas) {
         const nextMetrics = drawApp(
@@ -1815,7 +1669,7 @@ export function App() {
           isMagnifierEnabledRef.current,
           kanaCharactersRef.current,
           kanaProgressRef.current,
-          digitMemoryRef.current,
+          kanaCompletionPendingRef.current,
         );
 
         if (now - lastStatusUpdateRef.current > 100) {
@@ -1846,87 +1700,27 @@ export function App() {
     };
   };
 
+  const clearKanaCompletionHold = (side?: HandSide) => {
+    const sides = side ? [side] : SIDES;
+    for (const targetSide of sides) {
+      const timeoutId = kanaCompletionTimeoutsRef.current[targetSide];
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        kanaCompletionTimeoutsRef.current[targetSide] = null;
+      }
+      kanaCompletionPendingRef.current[targetSide] = false;
+    }
+  };
+
   const resetKanaProgress = () => {
+    clearKanaCompletionHold();
     kanaProgressRef.current = INITIAL_KANA_PROGRESS;
     setKanaProgress(INITIAL_KANA_PROGRESS);
   };
 
-  const setDigitMemoryState = (next: DigitMemoryState) => {
-    digitMemoryRef.current = next;
-    setDigitMemory(next);
-  };
-
-  const nextDigitMemoryRound = () => {
-    stopAtStart();
-    setDigitMemoryState(createDigitMemoryState(performance.now()));
-  };
-
-  const clearDigitMemoryInput = (side?: HandSide) => {
-    const next = {
-      ...digitMemoryRef.current,
-      phase: "input" as const,
-      strokes: {
-        left: side === "right" ? digitMemoryRef.current.strokes.left : [],
-        right: side === "left" ? digitMemoryRef.current.strokes.right : [],
-      },
-      results: {
-        left: side === "right" ? digitMemoryRef.current.results.left : null,
-        right: side === "left" ? digitMemoryRef.current.results.right : null,
-      },
-    };
-    setDigitMemoryState(next);
-    if (!side) {
-      pointerMapRef.current.clear();
-      digitStrokeDragRef.current.clear();
-      return;
-    }
-
-    for (const [pointerId, pointer] of pointerMapRef.current.entries()) {
-      if (pointer.side === side) {
-        pointerMapRef.current.delete(pointerId);
-      }
-    }
-    for (const [pointerId, drag] of digitStrokeDragRef.current.entries()) {
-      if (drag.side === side) {
-        digitStrokeDragRef.current.delete(pointerId);
-      }
-    }
-  };
-
-  const judgeDigitMemory = async () => {
-    if (isDigitJudging || digitMemoryRef.current.phase === "showing") {
-      return;
-    }
-
-    setIsDigitJudging(true);
-    const current = digitMemoryRef.current;
-
-    try {
-      const [left, right] = await Promise.all([
-        recognizeMemoryDigitSequence(current.prompts.left, current.strokes.left),
-        recognizeMemoryDigitSequence(current.prompts.right, current.strokes.right),
-      ]);
-      const next = {
-        ...current,
-        phase: "result" as const,
-        results: {
-          left: {
-            ...left,
-            isCorrect: left.recognized === current.prompts.left,
-          },
-          right: {
-            ...right,
-            isCorrect: right.recognized === current.prompts.right,
-          },
-        },
-      };
-      setDigitMemoryState(next);
-      pointerMapRef.current.clear();
-      digitStrokeDragRef.current.clear();
-    } finally {
-      setIsDigitJudging(false);
-    }
-  };
+  useEffect(() => {
+    return () => clearKanaCompletionHold();
+  }, []);
 
   const advanceKanaCharacter = (side: HandSide) => {
     setKanaCharacters((value) => {
@@ -1941,6 +1735,29 @@ export function App() {
     });
   };
 
+  const finishKanaCharacterAdvance = (side: HandSide) => {
+    const nextProgress = {
+      ...kanaProgressRef.current,
+      [side]: 0,
+    };
+    kanaProgressRef.current = nextProgress;
+    setKanaProgress(nextProgress);
+    advanceKanaCharacter(side);
+  };
+
+  const completeKanaCharacter = (side: HandSide) => {
+    if (kanaCompletionPendingRef.current[side]) {
+      return;
+    }
+
+    kanaCompletionPendingRef.current[side] = true;
+    kanaCompletionTimeoutsRef.current[side] = window.setTimeout(() => {
+      kanaCompletionTimeoutsRef.current[side] = null;
+      kanaCompletionPendingRef.current[side] = false;
+      finishKanaCharacterAdvance(side);
+    }, KANA_COMPLETION_HOLD_MS);
+  };
+
   const updateKanaPointer = (
     side: HandSide,
     point: Point,
@@ -1948,6 +1765,10 @@ export function App() {
     isFreshPointer: boolean,
     previousPoint: Point | null,
   ) => {
+    if (kanaCompletionPendingRef.current[side]) {
+      return;
+    }
+
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const glyphs = strokeDataForMode(settingsRef.current.mode);
@@ -2010,14 +1831,14 @@ export function App() {
       nextProgressWithStepChange >= Math.min(KANA_COMPLETION_PROGRESS, currentStep.strokeEndProgress - 0.001);
     const next = {
       ...kanaProgressRef.current,
-      [side]: isComplete ? 0 : nextProgressWithStepChange,
+      [side]: isComplete ? 1 : nextProgressWithStepChange,
     };
 
     kanaProgressRef.current = next;
     setKanaProgress(next);
 
     if (isComplete) {
-      advanceKanaCharacter(side);
+      completeKanaCharacter(side);
     }
   };
 
@@ -2184,49 +2005,6 @@ export function App() {
     setCustomStartOffset(drag.side, nextOffset);
   };
 
-  const startDigitStroke = (point: Point, side: HandSide, pointerId: number) => {
-    if (digitMemoryRef.current.phase !== "input") {
-      return false;
-    }
-
-    const nextStrokes = {
-      ...digitMemoryRef.current.strokes,
-      [side]: [...digitMemoryRef.current.strokes[side], [point]],
-    };
-    const strokeIndex = nextStrokes[side].length - 1;
-    setDigitMemoryState({
-      ...digitMemoryRef.current,
-      strokes: nextStrokes,
-      results: {
-        left: null,
-        right: null,
-      },
-    });
-    digitStrokeDragRef.current.set(pointerId, { pointerId, side, strokeIndex });
-
-    return true;
-  };
-
-  const moveDigitStroke = (point: Point, pointerId: number) => {
-    const drag = digitStrokeDragRef.current.get(pointerId);
-    if (!drag || digitMemoryRef.current.phase !== "input") {
-      return false;
-    }
-
-    const sideStrokes = digitMemoryRef.current.strokes[drag.side].map((stroke, index) =>
-      index === drag.strokeIndex ? [...stroke, point] : stroke,
-    );
-    setDigitMemoryState({
-      ...digitMemoryRef.current,
-      strokes: {
-        ...digitMemoryRef.current.strokes,
-        [drag.side]: sideStrokes,
-      },
-    });
-
-    return true;
-  };
-
   const updatePointer = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) {
@@ -2262,8 +2040,6 @@ export function App() {
     } catch {
       // Ignore pointers that were not captured or browser implementations without capture support.
     }
-
-    digitStrokeDragRef.current.delete(event.pointerId);
 
     if (monitorDragRef.current?.pointerId === event.pointerId) {
       monitorDragRef.current = null;
@@ -2318,13 +2094,6 @@ export function App() {
     }
 
     const point = pointFromEvent(event, canvas);
-    if (settingsRef.current.mode === "digit-memory") {
-      if (startDigitStroke(point, handFromPoint(point.x, canvas.clientWidth), event.pointerId)) {
-        updatePointer(event);
-      }
-      return;
-    }
-
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const { centers } = traceGeometry(width, height);
@@ -2406,14 +2175,6 @@ export function App() {
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) {
-      return;
-    }
-
-    if (settingsRef.current.mode === "digit-memory") {
-      const point = pointFromEvent(event, canvas);
-      if (moveDigitStroke(point, event.pointerId)) {
-        updatePointer(event);
-      }
       return;
     }
 
@@ -2502,6 +2263,7 @@ export function App() {
   };
 
   const stopAtStart = () => {
+    clearKanaCompletionHold();
     isRunningRef.current = false;
     setIsRunning(false);
     setElapsedMs(0);
@@ -2513,7 +2275,6 @@ export function App() {
     monitorDragRef.current = null;
     vertexDragRef.current = null;
     startDragRef.current = null;
-    digitStrokeDragRef.current.clear();
   };
 
   const resetPractice = () => {
@@ -2521,13 +2282,10 @@ export function App() {
     if (isStrokeTraceMode(settingsRef.current.mode)) {
       resetKanaProgress();
     }
-    if (isDigitMemoryMode(settingsRef.current.mode)) {
-      setDigitMemoryState(createDigitMemoryState(performance.now()));
-    }
   };
 
   const toggleStartEditMode = () => {
-    if (isStrokeTraceMode(settingsRef.current.mode) || isDigitMemoryMode(settingsRef.current.mode)) {
+    if (isStrokeTraceMode(settingsRef.current.mode)) {
       return;
     }
 
@@ -2550,9 +2308,6 @@ export function App() {
       kanaCharactersRef.current = nextCharacters;
       setKanaCharacters(nextCharacters);
       resetKanaProgress();
-    }
-    if (isDigitMemoryMode(mode)) {
-      setDigitMemoryState(createDigitMemoryState(performance.now()));
     }
     setSettings((value) => {
       if (mode === "polygon" || mode === "circle") {
@@ -2643,10 +2398,6 @@ export function App() {
       return;
     }
 
-    if (isDigitMemoryMode(settingsRef.current.mode)) {
-      return;
-    }
-
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
 
@@ -2712,54 +2463,15 @@ export function App() {
     <main className="app-shell">
       <section className="toolbar" aria-label="操作">
         <div className="control-group mode-tabs" role="tablist" aria-label="モード">
-          <button
-            className={
-              !isStrokeTraceMode(settings.mode) &&
-              !isDigitMemoryMode(settings.mode) &&
-              geometricModeForSide(settings, "left") === "polygon" &&
-              geometricModeForSide(settings, "right") === "polygon"
-                ? "active"
-                : ""
-            }
-            type="button"
-            onClick={() => switchMode("polygon")}
-          >
-            多角形
+          <button className={isFigureMode ? "active" : ""} type="button" onClick={() => switchMode("polygon")}>
+            図形
           </button>
           <button
-            className={
-              !isStrokeTraceMode(settings.mode) &&
-              !isDigitMemoryMode(settings.mode) &&
-              geometricModeForSide(settings, "left") === "circle" &&
-              geometricModeForSide(settings, "right") === "circle"
-                ? "active"
-                : ""
-            }
+            className={settings.mode === "characters" ? "active" : ""}
             type="button"
-            onClick={() => switchMode("circle")}
+            onClick={() => switchMode("characters")}
           >
-            円
-          </button>
-          <button
-            className={settings.mode === "kana" ? "active" : ""}
-            type="button"
-            onClick={() => switchMode("kana")}
-          >
-            ひらがな
-          </button>
-          <button
-            className={settings.mode === "kanji-grade1-2" ? "active" : ""}
-            type="button"
-            onClick={() => switchMode("kanji-grade1-2")}
-          >
-            小1・小2漢字
-          </button>
-          <button
-            className={settings.mode === "digit-memory" ? "active" : ""}
-            type="button"
-            onClick={() => switchMode("digit-memory")}
-          >
-            数字記憶
+            文字
           </button>
         </div>
 
@@ -2774,81 +2486,79 @@ export function App() {
           {isFullscreen ? <Minimize2 size={20} /> : <Maximize2 size={20} />}
         </button>
 
-        {SIDES.map((side) => (
-          <div className="control-group side-shape" key={`${side}-shape`} aria-label={`${sideLabel(side)}手の設定`}>
-            <span>{sideLabel(side)}手</span>
-            <select
-              aria-label={`${sideLabel(side)}手の形`}
-              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
-              value={shapeSelectionValueForSide(settings, side)}
-              onChange={(event) => setSideShape(side, event.target.value)}
-            >
-              {SHAPE_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        ))}
-
-        <div className="control-group path-edit" aria-label="軌跡編集">
-          <span>軌跡</span>
-          <button
-            className={editMode === "vertices" ? "active" : ""}
-            disabled={
-              isStrokeTraceMode(settings.mode) ||
-              isDigitMemoryMode(settings.mode) ||
-              (geometricModeForSide(settings, "left") !== "polygon" &&
-                geometricModeForSide(settings, "right") !== "polygon")
-            }
-            type="button"
-            onClick={() => setEditMode((value) => (value === "vertices" ? "none" : "vertices"))}
-          >
-            頂点編集
-          </button>
-          <button
-            className={editMode === "starts" ? "active" : ""}
-            disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
-            type="button"
-            onClick={toggleStartEditMode}
-          >
-            開始点編集
-          </button>
-        </div>
-
-        <div className="control-group touch-magnifier" aria-label="タッチ拡大">
-          <span>レンズ</span>
-          <button
-            className={isMagnifierEnabled ? "active" : ""}
-            disabled={isStrokeTraceMode(settings.mode)}
-            type="button"
-            onClick={() => setIsMagnifierEnabled((value) => !value)}
-          >
-            {isMagnifierEnabled ? "オン" : "オフ"}
-          </button>
-        </div>
-
-        <label className="control-group auto-reverse-select">
-          <span>反転</span>
-          <select
-            aria-label="逆回転までの周回数"
-            disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
-            value={settings.autoReverseEveryLaps}
-            onChange={(event) =>
-              setSettings((value) => ({
-                ...value,
-                autoReverseEveryLaps: Number(event.target.value),
-              }))
-            }
-          >
-            {AUTO_REVERSE_LAP_OPTIONS.map((laps) => (
-              <option key={laps} value={laps}>
-                {laps}周
-              </option>
+        {isFigureMode && (
+          <>
+            {SIDES.map((side) => (
+              <div className="control-group side-shape" key={`${side}-shape`} aria-label={`${sideLabel(side)}手の設定`}>
+                <span>{sideLabel(side)}手</span>
+                <select
+                  aria-label={`${sideLabel(side)}手の形`}
+                  value={shapeSelectionValueForSide(settings, side)}
+                  onChange={(event) => setSideShape(side, event.target.value)}
+                >
+                  {SHAPE_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             ))}
-          </select>
-        </label>
+
+            <div className="control-group path-edit" aria-label="軌跡編集">
+              <span>軌跡</span>
+              <button
+                className={editMode === "vertices" ? "active" : ""}
+                disabled={
+                  geometricModeForSide(settings, "left") !== "polygon" &&
+                  geometricModeForSide(settings, "right") !== "polygon"
+                }
+                type="button"
+                onClick={() => setEditMode((value) => (value === "vertices" ? "none" : "vertices"))}
+              >
+                頂点編集
+              </button>
+              <button
+                className={editMode === "starts" ? "active" : ""}
+                type="button"
+                onClick={toggleStartEditMode}
+              >
+                開始点編集
+              </button>
+            </div>
+
+            <div className="control-group touch-magnifier" aria-label="タッチ拡大">
+              <span>レンズ</span>
+              <button
+                className={isMagnifierEnabled ? "active" : ""}
+                type="button"
+                onClick={() => setIsMagnifierEnabled((value) => !value)}
+              >
+                {isMagnifierEnabled ? "オン" : "オフ"}
+              </button>
+            </div>
+
+            <label className="control-group auto-reverse-select">
+              <span>反転</span>
+              <select
+                aria-label="逆回転までの周回数"
+                value={settings.autoReverseEveryLaps}
+                onChange={(event) =>
+                  setSettings((value) => ({
+                    ...value,
+                    autoReverseEveryLaps: Number(event.target.value),
+                  }))
+                }
+              >
+                {AUTO_REVERSE_LAP_OPTIONS.map((laps) => (
+                  <option key={laps} value={laps}>
+                    {laps === 0 ? "反転しない" : `${laps}周`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        )}
 
         {isStrokeTraceMode(settings.mode) && (
           <div className="control-group kana-characters" aria-label="練習文字">
@@ -2861,83 +2571,75 @@ export function App() {
           </div>
         )}
 
-        {isDigitMemoryMode(settings.mode) && (
-          <div className="control-group digit-memory-controls" aria-label="数字記憶操作">
-            <span>文字</span>
-            <strong>
-              {isDigitJudging ? "判定中" : digitMemory.phase === "showing" ? "表示中" : digitMemory.phase === "input" ? "入力" : "結果"}
-            </strong>
-            <button
-              className="digit-memory-judge"
-              disabled={digitMemory.phase === "showing" || isDigitJudging}
-              type="button"
-              onClick={() => {
-                void judgeDigitMemory();
-              }}
-            >
-              判定
-            </button>
-            <button
-              disabled={digitMemory.phase === "showing" || isDigitJudging}
-              type="button"
-              onClick={() => clearDigitMemoryInput("left")}
-            >
-              左を消去
-            </button>
-            <button
-              disabled={digitMemory.phase === "showing" || isDigitJudging}
-              type="button"
-              onClick={() => clearDigitMemoryInput("right")}
-            >
-              右を消去
-            </button>
-            <button disabled={isDigitJudging} type="button" onClick={nextDigitMemoryRound}>
-              次の文字
-            </button>
+        {shouldShowHomeScreenHint && (
+          <div className="home-screen-hint" role="note">
+            Safariで画面が下がる場合は、共有から「ホーム画面に追加」して起動してください。
           </div>
         )}
 
-        {SIDES.map((side) => (
-          <div className="control-group hand-motion" key={side} aria-label={`${sideLabel(side)}手の動き`}>
-            <span>{sideLabel(side)}手</span>
-            <button
-              className={settings.directions[side] === -1 ? "active" : ""}
-              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
-              type="button"
-              onClick={() =>
-                setSettings((value) => ({
-                  ...value,
-                  directions: {
-                    ...value.directions,
-                    [side]: value.directions[side] === 1 ? -1 : 1,
-                  },
-                }))
-              }
-            >
-              {isStrokeTraceMode(settings.mode) ? "筆順" : settings.directions[side] === 1 ? "順" : "逆"}
-            </button>
-            <select
-              aria-label={`${sideLabel(side)}手の速度`}
-              disabled={isStrokeTraceMode(settings.mode) || isDigitMemoryMode(settings.mode)}
-              value={settings.speedMultipliers[side]}
-              onChange={(event) =>
-                setSettings((value) => ({
-                  ...value,
-                  speedMultipliers: {
-                    ...value.speedMultipliers,
-                    [side]: Number(event.target.value),
-                  },
-                }))
-              }
-            >
-            {SPEED_OPTIONS.map((speed) => (
-              <option key={speed} value={speed}>
-                  {formatDisplaySpeed(speed)}
-              </option>
-            ))}
-            </select>
+        {isFigureMode &&
+          SIDES.map((side) => (
+            <div className="control-group hand-motion" key={side} aria-label={`${sideLabel(side)}手の動き`}>
+              <span>{sideLabel(side)}手</span>
+              <button
+                className={settings.directions[side] === -1 ? "active" : ""}
+                type="button"
+                onClick={() =>
+                  setSettings((value) => ({
+                    ...value,
+                    directions: {
+                      ...value.directions,
+                      [side]: value.directions[side] === 1 ? -1 : 1,
+                    },
+                  }))
+                }
+              >
+                {settings.directions[side] === 1 ? "順" : "逆"}
+              </button>
+              <select
+                aria-label={`${sideLabel(side)}手の速度`}
+                value={settings.speedMultipliers[side]}
+                onChange={(event) =>
+                  setSettings((value) => ({
+                    ...value,
+                    speedMultipliers: {
+                      ...value.speedMultipliers,
+                      [side]: Number(event.target.value),
+                    },
+                  }))
+                }
+              >
+                {SPEED_OPTIONS.map((speed) => (
+                  <option key={speed} value={speed}>
+                    {formatDisplaySpeed(speed)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+
+        <div className="toolbar-distances" aria-label="ズレ">
+          <div
+            className="distance-chip"
+            style={{
+              backgroundColor: leftDistanceFeedback.backgroundColor,
+              boxShadow: leftDistanceFeedback.boxShadow,
+            }}
+          >
+            <span>左ズレ</span>
+            <strong style={{ color: leftDistanceFeedback.valueColor }}>{formatDistance(metrics.left.distance)}</strong>
           </div>
-        ))}
+          <div
+            className="distance-chip"
+            style={{
+              backgroundColor: rightDistanceFeedback.backgroundColor,
+              boxShadow: rightDistanceFeedback.boxShadow,
+            }}
+          >
+            <span>右ズレ</span>
+            <strong style={{ color: rightDistanceFeedback.valueColor }}>{formatDistance(metrics.right.distance)}</strong>
+          </div>
+        </div>
 
         <div className="transport">
           <button
@@ -2954,49 +2656,6 @@ export function App() {
         </div>
       </section>
 
-      <section className="metrics" aria-label="状態">
-        <div>
-          <span>状態</span>
-          <strong>{isRunning ? "進行中" : "停止中"}</strong>
-        </div>
-        <div>
-          <span>形</span>
-          <strong>{modeLabel}</strong>
-        </div>
-        <div>
-          <span>周回</span>
-          <strong>{isStrokeTraceMode(settings.mode) ? `${kanaCompletion}%` : currentLap}</strong>
-        </div>
-        <div
-          className="metric-distance"
-          style={{
-            backgroundColor: leftDistanceFeedback.backgroundColor,
-            boxShadow: leftDistanceFeedback.boxShadow,
-          }}
-        >
-          <span>左ズレ</span>
-          <strong style={{ color: leftDistanceFeedback.valueColor }}>{formatDistance(metrics.left.distance)}</strong>
-        </div>
-        <div
-          className="metric-distance"
-          style={{
-            backgroundColor: rightDistanceFeedback.backgroundColor,
-            boxShadow: rightDistanceFeedback.boxShadow,
-          }}
-        >
-          <span>右ズレ</span>
-          <strong style={{ color: rightDistanceFeedback.valueColor }}>{formatDistance(metrics.right.distance)}</strong>
-        </div>
-        <div>
-          <span>同期</span>
-          <strong>{totalScore}%</strong>
-        </div>
-        <div>
-          <span>動き</span>
-          <strong>{motionLabel}</strong>
-        </div>
-      </section>
-
       <canvas
         ref={canvasRef}
         aria-label="左右の位相ずれ軌跡"
@@ -3007,6 +2666,44 @@ export function App() {
         onPointerMove={handlePointerMove}
         onPointerUp={removePointer}
       />
+    </main>
+  );
+}
+
+export function App() {
+  const [appMode, setAppMode] = useState<AppMode>("trace");
+
+  return (
+    <main className="integrated-app">
+      <section className="app-mode-tabs" role="tablist" aria-label="プログラム">
+        <button
+          className={appMode === "trace" ? "active" : ""}
+          type="button"
+          onClick={() => setAppMode("trace")}
+        >
+          なぞり
+        </button>
+        <button
+          className={appMode === "polygon-swap" ? "active" : ""}
+          type="button"
+          onClick={() => setAppMode("polygon-swap")}
+        >
+          多角形交換
+        </button>
+        <button
+          className={appMode === "juggling-swap" ? "active" : ""}
+          type="button"
+          onClick={() => setAppMode("juggling-swap")}
+        >
+          球投げ交換
+        </button>
+      </section>
+
+      <section className="app-mode-view" aria-label="選択中のプログラム">
+        {appMode === "trace" && <TracePracticeApp />}
+        {appMode === "polygon-swap" && <PolygonSwapApp />}
+        {appMode === "juggling-swap" && <JugglingSwapApp />}
+      </section>
     </main>
   );
 }
